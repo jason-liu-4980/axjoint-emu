@@ -851,6 +851,274 @@ void TestBilinearResizeAndMetalAsmEdges() {
     std::remove(bad_p.c_str());
 }
 
+void TestTier2OpsAndFlags() {
+    // 1) kOpYuvCcm 16-bit Q14 BGR (exercises int64_t accumulation, shift=14, qmax=65535)
+    const int YH = 2, YW = 4;
+    std::vector<std::uint16_t> nv12_16(static_cast<std::size_t>((YH * 3 / 2) * YW));
+    for (std::size_t i = 0; i < nv12_16.size(); ++i) {
+        nv12_16[i] = static_cast<std::uint16_t>((i * 5113u + 40000u) & 0xFFFFu);
+    }
+    const std::int32_t M14[12] = {16384, 29035, 16, 16384, -5632, -11701, 16384, -16, 22965, 0, 0, 0};
+    const std::int32_t O14[4] = {-3718528, 2218624, -2937472, 0};
+    std::vector<std::uint16_t> yuv16_ref(static_cast<std::size_t>(YH * YW * 4), 0u);
+    for (int y = 0; y < YH; ++y) {
+        for (int x = 0; x < YW; ++x) {
+            const std::int64_t Y = nv12_16[static_cast<std::size_t>(y * YW + x)];
+            const std::int64_t U = nv12_16[static_cast<std::size_t>(YH * YW + (y / 2) * YW + (x & ~1))];
+            const std::int64_t V = nv12_16[static_cast<std::size_t>(YH * YW + (y / 2) * YW + (x & ~1) + 1)];
+            for (int c = 0; c < 4; ++c) {
+                const std::int64_t s = static_cast<std::int64_t>(M14[c * 3 + 0]) * Y +
+                                       static_cast<std::int64_t>(M14[c * 3 + 1]) * U +
+                                       static_cast<std::int64_t>(M14[c * 3 + 2]) * V +
+                                       static_cast<std::int64_t>(O14[c]) + 8192;
+                const std::int64_t q = std::clamp<std::int64_t>(s >> 14, 0, 65535);
+                yuv16_ref[static_cast<std::size_t>((y * YW + x) * 4 + c)] = static_cast<std::uint16_t>(q);
+            }
+        }
+    }
+
+    // 2) kOpConv signed 16-bit (oftr_signed=1) and ftr_offset0=1 across 18 channels (>16 tile)
+    const int CH = 4, CW = 4, CC = 4, COC = 18;
+    const int CK = 3 * 3 * CC;
+    std::vector<std::uint8_t> conv_in(static_cast<std::size_t>(CH * CW * CC));
+    for (std::size_t i = 0; i < conv_in.size(); ++i) {
+        conv_in[i] = static_cast<std::uint8_t>((i * 53u + 17u) & 0xFFu);
+    }
+    std::vector<std::int8_t> cw(static_cast<std::size_t>(COC * CK));
+    for (std::size_t i = 0; i < cw.size(); ++i) {
+        cw[i] = static_cast<std::int8_t>(static_cast<int>((i * 23u + 5u) % 25u) - 12);
+    }
+    const int oc_pad16 = ((COC + 15) / 16) * 16;
+    std::vector<float> csc(static_cast<std::size_t>(oc_pad16), 0.0f);
+    std::vector<float> cbi(static_cast<std::size_t>(oc_pad16), 0.0f);
+    std::vector<std::int32_t> coff(static_cast<std::size_t>(oc_pad16), 0);
+    for (int o = 0; o < COC; ++o) {
+        csc[o] = 0.5f + 0.25f * static_cast<float>(o % 4);
+        cbi[o] = (o % 2 == 0) ? -25000.0f : 25000.0f;
+        std::int32_t wsum = 0;
+        for (int k = 0; k < CK; ++k) wsum += static_cast<std::int32_t>(cw[o * CK + k]);
+        coff[o] = -255 * wsum;
+    }
+
+    std::vector<std::uint16_t> conv_i16_ref(static_cast<std::size_t>(CH * CW * COC), 0u);
+    std::vector<std::uint16_t> conv_off0_ref(static_cast<std::size_t>(CH * CW * COC), 0u);
+    for (int y = 0; y < CH; ++y) {
+        for (int x = 0; x < CW; ++x) {
+            for (int o = 0; o < COC; ++o) {
+                std::int64_t acc = 0, acc_x = 0;
+                for (int dy = 0; dy < 3; ++dy) {
+                    for (int dx = 0; dx < 3; ++dx) {
+                        const int iy = y + dy - 1, ix = x + dx - 1;
+                        for (int c = 0; c < CC; ++c) {
+                            const std::int64_t xv =
+                                (iy >= 0 && iy < CH && ix >= 0 && ix < CW)
+                                    ? static_cast<std::int64_t>(conv_in[(iy * CW + ix) * CC + c])
+                                    : 128;
+                            const std::int64_t wv = cw[o * CK + (dy * 3 + dx) * CC + c];
+                            acc += xv * wv;
+                            acc_x += xv;
+                        }
+                    }
+                }
+                const std::int32_t h1 = static_cast<std::int32_t>(
+                    (static_cast<std::uint32_t>(acc) << 1) + static_cast<std::uint32_t>(coff[o]));
+                const float y1 = std::clamp(RintEven(static_cast<float>(h1) * csc[o] + cbi[o]),
+                                            -32768.0f, 32767.0f);
+                conv_i16_ref[(y * CW + x) * COC + o] =
+                    static_cast<std::uint16_t>(static_cast<std::int16_t>(y1));
+
+                const std::int64_t full0 =
+                    4 * acc + 2 * acc_x + 2 * static_cast<std::int64_t>(coff[o]) -
+                    static_cast<std::int64_t>(CK) * 255;
+                const std::int64_t h0 = full0 / 2;
+                const float y0 = std::clamp(RintEven(static_cast<float>(h0) * csc[o] + cbi[o]),
+                                            -32768.0f, 32767.0f);
+                conv_off0_ref[(y * CW + x) * COC + o] =
+                    static_cast<std::uint16_t>(static_cast<std::int16_t>(y0));
+            }
+        }
+    }
+
+    // 3) kOpFma INT8/INT16/UINT4 decode, FTZ, and INT8/INT16 outputs
+    const int FN = 16;
+    std::vector<std::uint8_t> fma_i8_raw(FN);
+    std::vector<std::uint16_t> fma_i16_raw(FN);
+    std::vector<float> fma_f32_in(FN);
+    std::vector<std::uint8_t> fma_u4_in(FN);  // each byte repeated twice
+    for (int i = 0; i < FN; ++i) {
+        fma_i8_raw[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>((i * 19) - 120));
+        fma_i16_raw[i] = static_cast<std::uint16_t>(static_cast<std::int16_t>((i * 5000) - 32700));
+        fma_u4_in[i] = static_cast<std::uint8_t>(((i / 2) * 3 + 1) | (((i / 2) * 5 + 2) << 4));
+    }
+    fma_f32_in = {1.0e-40f, -1.0e-40f, 127.6f, -128.6f, 2.5f, 3.5f, -2.5f, -3.5f,
+                  10.0f, -10.0f, 120.0f, -125.0f, 0.0f, -0.0f, 1.0e10f, -1.0e10f};
+
+    std::vector<std::uint16_t> fma_out_i16_ref(FN);
+    std::vector<std::uint8_t> fma_out_i8_ref(FN);
+    auto ftz32 = [](float v) -> float {
+        std::uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        if (((u >> 23) & 0xFFu) == 0u && (u & 0x7FFFFFu) != 0u) {
+            u &= 0x80000000u;
+            std::memcpy(&v, &u, sizeof(v));
+        }
+        return v;
+    };
+    for (int i = 0; i < FN; ++i) {
+        const float a = static_cast<float>(static_cast<std::int8_t>(fma_i8_raw[i]));
+        const float b = static_cast<float>(static_cast<std::int16_t>(fma_i16_raw[i]));
+        const float s = static_cast<float>(static_cast<double>(a) + static_cast<double>(b));
+        const double q = std::clamp(std::rint(static_cast<double>(s)), -32768.0, 32767.0);
+        fma_out_i16_ref[i] = static_cast<std::uint16_t>(static_cast<std::int16_t>(q));
+
+        const float xf = ftz32(fma_f32_in[i]);
+        const int bv = fma_u4_in[i];
+        const float nib = static_cast<float>((i & 1) ? ((bv >> 4) & 0xF) : (bv & 0xF));
+        const float s2 = ftz32(static_cast<float>(static_cast<double>(xf) + static_cast<double>(nib)));
+        const double q8 = std::clamp(std::rint(static_cast<double>(s2)), -128.0, 127.0);
+        fma_out_i8_ref[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q8));
+    }
+
+    SyntheticAxirBuilder b;
+    const std::int32_t s_nv12 = b.AddInput("nv12_16", axir::kDtypeU16, {1, YH * 3 / 2, YW, 1});
+    const std::int32_t s_cin = b.AddInput("conv_in", axir::kDtypeU8, {1, CH, CW, CC});
+    const std::int32_t s_fi8 = b.AddInput("fi8", axir::kDtypeU8, {FN});
+    const std::int32_t s_fi16 = b.AddInput("fi16", axir::kDtypeU16, {FN});
+    const std::int32_t s_ff32 = b.AddInput("ff32", axir::kDtypeF32, {FN});
+    const std::int32_t s_fu4 = b.AddInput("fu4", axir::kDtypeU8, {FN});
+
+    // Op: 16-bit Q14 YUV_CCM
+    axir::OpDesc op_y16{};
+    op_y16.op_type = axir::kOpYuvCcm;
+    op_y16.out_dtype = axir::kDtypeU16;
+    op_y16.out_elems = static_cast<std::uint64_t>(YH * YW * 4);
+    op_y16.out_ndim = 4u;
+    op_y16.last_use_op = 1000;
+    op_y16.out_shape[0] = 1; op_y16.out_shape[1] = YH; op_y16.out_shape[2] = YW; op_y16.out_shape[3] = 4;
+    op_y16.out_shape[4] = 1; op_y16.out_shape[5] = 1;
+    op_y16.i[0] = b.AddDirectView(s_nv12, axir::kDtypeU16, {1, YH, YW, 1}, 0);
+    op_y16.i[1] = b.AddDirectView(s_nv12, axir::kDtypeU16, {1, YH / 2, YW, 1}, YH * YW);
+    op_y16.i[2] = YH; op_y16.i[3] = YW; op_y16.i[4] = 0;
+    for (int k = 0; k < 12; ++k) op_y16.i[5 + k] = M14[k];
+    for (int k = 0; k < 4; ++k) op_y16.i[17 + k] = O14[k];
+    op_y16.i[21] = 14;
+    op_y16.i[22] = 65535;
+    const std::int32_t s_y16 = b.AddOp(op_y16);
+
+    // Ops: signed i16 conv (offset=1 and offset=0)
+    const auto cw_pack = PackSme16x4(cw, COC, 3, 3, CC);
+    const std::int32_t b_cw = b.AddBlob(cw_pack.data(), cw_pack.size());
+    const std::int32_t b_csc = b.AddBlob(csc.data(), csc.size() * sizeof(float));
+    const std::int32_t b_cbi = b.AddBlob(cbi.data(), cbi.size() * sizeof(float));
+    const std::int32_t b_coff = b.AddBlob(coff.data(), coff.size() * sizeof(std::int32_t));
+    const std::int32_t asm_cin = b.AddDirectView(s_cin, axir::kDtypeU8, {1, CH, CW, CC});
+
+    auto make_conv = [&](std::int64_t flags) -> std::int32_t {
+        axir::OpDesc c{};
+        c.op_type = axir::kOpConv;
+        c.out_dtype = axir::kDtypeU16;
+        c.out_elems = static_cast<std::uint64_t>(CH * CW * COC);
+        c.out_ndim = 4u;
+        c.last_use_op = 1000;
+        c.out_shape[0] = 1; c.out_shape[1] = CH; c.out_shape[2] = CW; c.out_shape[3] = COC;
+        c.out_shape[4] = 1; c.out_shape[5] = 1;
+        c.i[0] = asm_cin;
+        c.i[1] = 1; c.i[2] = CH; c.i[3] = CW; c.i[4] = CC;
+        c.i[5] = CH; c.i[6] = CW; c.i[7] = COC;
+        c.i[8] = CH; c.i[9] = CW;
+        c.i[10] = 3; c.i[11] = 3; c.i[12] = 1; c.i[13] = 1;
+        c.i[14] = 1; c.i[15] = 1; c.i[16] = 1; c.i[17] = 1;
+        c.i[18] = 1; c.i[19] = 128; c.i[20] = 8; c.i[21] = 23; c.i[22] = 16;
+        c.i[23] = 1; c.i[24] = 1; c.i[25] = axir::kWeightLayoutSme16x4;
+        c.i[26] = b_cw; c.i[27] = b_csc; c.i[28] = b_cbi; c.i[29] = b_coff;
+        c.l[0] = flags;
+        return b.AddOp(c);
+    };
+    const std::int32_t s_ci16 = make_conv(axir::kConvFlagOftrSigned);
+    const std::int32_t s_coff0 = make_conv(axir::kConvFlagOftrSigned | axir::kConvFlagFtrOffset0);
+
+    // Ops: FMA i8 + i16 -> i16, and f32 + u4 (ftz) -> i8
+    const std::int32_t w_add = b.AddInt32Aux({2, 0, 0, 0, 3, 1, 0, 0, 0, 6, 0, 0});
+    axir::OpDesc f1{};
+    f1.op_type = axir::kOpFma;
+    f1.out_dtype = axir::kDtypeU16;
+    f1.out_elems = FN;
+    f1.out_ndim = 1u;
+    f1.last_use_op = 1000;
+    f1.out_shape[0] = FN;
+    for (int d = 1; d < 6; ++d) f1.out_shape[d] = 1;
+    f1.i[0] = b.AddDirectView(s_fi8, axir::kDtypeF32, {FN});
+    f1.i[1] = b.AddDirectView(s_fi16, axir::kDtypeF32, {FN});
+    f1.i[2] = -1; f1.i[3] = -1;
+    f1.i[4] = FN; f1.i[5] = FN;
+    f1.i[26] = -1;
+    f1.i[27] = 4;  // INT16 output
+    f1.i[28] = 3;
+    f1.i[29] = w_add;
+    f1.l[0] = (1 << 0) | (2 << 2);  // Ch0=i8, Ch1=i16
+    const std::int32_t s_f1 = b.AddOp(f1);
+
+    axir::OpDesc f2{};
+    f2.op_type = axir::kOpFma;
+    f2.out_dtype = axir::kDtypeU8;
+    f2.out_elems = FN;
+    f2.out_ndim = 1u;
+    f2.last_use_op = 1000;
+    f2.out_shape[0] = FN;
+    for (int d = 1; d < 6; ++d) f2.out_shape[d] = 1;
+    f2.i[0] = b.AddDirectView(s_ff32, axir::kDtypeF32, {FN});
+    f2.i[1] = b.AddDirectView(s_fu4, axir::kDtypeF32, {FN});
+    f2.i[2] = -1; f2.i[3] = -1;
+    f2.i[4] = FN; f2.i[5] = FN;
+    f2.i[26] = -1;
+    f2.i[27] = 2;  // INT8 output
+    f2.i[28] = 3;
+    f2.i[29] = w_add;
+    f2.l[0] = (3 << 2) | axir::kFmaFlagFtz;  // Ch1=u4_nibble + FTZ
+    const std::int32_t s_f2 = b.AddOp(f2);
+
+    b.AddOutput("y_yuv16", axir::kDtypeU16, {1, YH, YW, 4}, b.AddDirectView(s_y16, axir::kDtypeU16, {1, YH, YW, 4}));
+    b.AddOutput("y_ci16", axir::kDtypeU16, {1, CH, CW, COC}, b.AddDirectView(s_ci16, axir::kDtypeU16, {1, CH, CW, COC}));
+    b.AddOutput("y_coff0", axir::kDtypeU16, {1, CH, CW, COC}, b.AddDirectView(s_coff0, axir::kDtypeU16, {1, CH, CW, COC}));
+    b.AddOutput("y_fi16", axir::kDtypeU16, {FN}, b.AddDirectView(s_f1, axir::kDtypeU16, {FN}));
+    b.AddOutput("y_fi8", axir::kDtypeU8, {FN}, b.AddDirectView(s_f2, axir::kDtypeU8, {FN}));
+
+    auto to_bytes = [](const auto& vec) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> out(vec.size() * sizeof(vec[0]));
+        std::memcpy(out.data(), vec.data(), out.size());
+        return out;
+    };
+    const std::string p = TempPath("axjoint_tier2_ops.axir");
+    Check(b.Write(p), "write tier2 ops .axir");
+    VerifyCrossBackend(
+        p,
+        {nv12_16.data(), conv_in.data(), fma_i8_raw.data(), fma_i16_raw.data(),
+         fma_f32_in.data(), fma_u4_in.data()},
+        {to_bytes(yuv16_ref), to_bytes(conv_i16_ref), to_bytes(conv_off0_ref),
+         to_bytes(fma_out_i16_ref), fma_out_i8_ref},
+        "tier2 yuv16 + signed/off0 conv + fma i8/i16/u4/ftz");
+    std::remove(p.c_str());
+
+    // Negative validation check: kOpYuvCcm shift out of range (> 30)
+    SyntheticAxirBuilder bad;
+    const std::int32_t bs = bad.AddInput("x", axir::kDtypeU8, {1, 6, 4, 1});
+    axir::OpDesc bad_y{};
+    bad_y.op_type = axir::kOpYuvCcm;
+    bad_y.out_dtype = axir::kDtypeU8;
+    bad_y.out_elems = 4u * 4u * 4u;
+    bad_y.out_ndim = 4u;
+    bad_y.last_use_op = 10;
+    bad_y.out_shape[0] = 1; bad_y.out_shape[1] = 4; bad_y.out_shape[2] = 4; bad_y.out_shape[3] = 4;
+    bad_y.i[0] = bad.AddDirectView(bs, axir::kDtypeU8, {1, 4, 4, 1}, 0);
+    bad_y.i[1] = bad.AddDirectView(bs, axir::kDtypeU8, {1, 2, 4, 1}, 16);
+    bad_y.i[2] = 4; bad_y.i[3] = 4; bad_y.i[4] = 0; bad_y.i[21] = 31;
+    bad.AddOp(bad_y);
+    const std::string bad_p = TempPath("axjoint_bad_yuv.axir");
+    Check(bad.Write(bad_p), "write invalid yuv shift .axir");
+    Check(axir_load(bad_p.c_str()) == nullptr, "axir_load rejects invalid yuv shift");
+    std::remove(bad_p.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -861,6 +1129,7 @@ int main() {
     TestSyntheticConvAndPool();
     TestSyntheticSubIpsAndU16Conv();
     TestBilinearResizeAndMetalAsmEdges();
+    TestTier2OpsAndFlags();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test check(s) failed\n", g_failures);
         return 1;

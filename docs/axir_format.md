@@ -42,10 +42,10 @@ conv/FMA parameter bounds, and acyclic `AsmNode` references.
 | Code | Opcode | Semantics |
 |---:|---|---|
 | `0` | `kOpInput` | Caller-bound input tensor slot (`i[0]` = graph name offset, `i[1]` = NEU name offset) |
-| `1` | `kOpConv` | 2D / grouped / depthwise quantized convolution (u8 or u16 input; u8 / u16 / f32 output; optional fused u8 max-pool) |
+| `1` | `kOpConv` | 2D / grouped / depthwise quantized convolution (u8 or u16 input; u8 / u16 / i16 / f32 output; optional fused u8 max-pool; `l[0]` bit 0 = signed 16-bit `pm=23` output, bit 1 = `conv_ftr_offset=0` odd weights) |
 | `2` | `kOpMaxPool` | NHWC uint8 window max-pooling (`lp x pp`, stride `lp x pp`) |
-| `3` | `kOpYuvCcm` | Fused NV12/NV21 -> 4-channel Q12 fixed-point CCM: `clamp((M[c]*[Y,U,V] + O[c] + 2048) >> 12, 0, 255)` |
-| `4` | `kOpFma` | 4-input crossbar FMA unit (add/sub/mul/div, optional fp64-accumulated stats reduction, optional 65,536-entry IDRC LUT, u8/u16/f32 output) |
+| `3` | `kOpYuvCcm` | Fused NV12/NV21 -> 4-channel fixed-point CCM (`int64` accumulation): `clamp((M[c]*[Y,U,V] + O[c] + (1 << (shift - 1))) >> shift, 0, qmax)`; `i[21]` = shift (0 defaults to 12), `i[22]` = qmax (0 defaults to 255), output `kDtypeU8` or `kDtypeU16` |
+| `4` | `kOpFma` | 4-input crossbar FMA unit (add/sub/mul/div, optional fp64-accumulated stats reduction, optional 65,536-entry IDRC LUT; `l[0]` bits `2*c..2*c+1` per-channel input decode `0=none, 1=i8, 2=i16, 3=u4_nibble`, bit 8 = subnormal FTZ; `out_mode` 1=u8, 2=i8, 3=u16, 4=i16, 5=f32) |
 | `5` | `kOpPack` | uint8 -> uint16 lane pack (mode 0: `v << 8`, mode 1: `v`) |
 | `6` | `kOpUnpack` | uint16 -> uint8 lane unpack (mode 0: `v >> 8`, mode 1: `v & 0xFF`) |
 | `7` | `kOpAreaResize` | Power-of-two `kw x kh` integer box average with optional `0x8000` signed bias toggle |
@@ -70,15 +70,20 @@ All backends build with `-ffp-contract=off -fno-fast-math` and apply the same
 rounding sequence:
 
 ```text
-u8  input:  h = wrap32(2 * acc_u32 + off_i32)
-            y = float(h) * scale + bias
-u16 input:  a = (int64(acc_hi) << 8) + int64(acc_lo)
-            h = 2 * a + off_i64
-            y = float(h) * scale + bias
+u8  input (ftr_offset=1):  h = wrap32(2 * acc_u32 + off_i32)
+                           y = float(h) * scale + bias
+u8  input (ftr_offset=0):  h = trunc((4 * acc_i64 + 2 * acc_x + 2 * off_i64 - 255 * K) / 2)
+                           y = float(h) * scale + bias
+u16 input (ftr_offset=1):  a = (int64(acc_hi) << 8) + int64(acc_lo)
+                           h = 2 * a + off_i64
+                           y = float(h) * scale + bias
+u16 input (ftr_offset=0):  h = trunc((4 * a + 2 * acc_x + 2 * off_i64 - 65535 * K) / 2)
+                           y = float(h) * scale + bias
 
-pm = 20 (u8 ):  uint8(clamp(rint_even(y), 0, (1 << out_bit) - 1))  [+ optional u8 MaxPool]
-pm = 23 (u16):  uint16(clamp(rint_even(y), 0, 65535))
-pm = 26 (f32):  float32(y)
+pm = 20 (u8 ):             uint8(clamp(rint_even(y), 0, (1 << out_bit) - 1))  [+ optional u8 MaxPool]
+pm = 23 (u16, unsigned):   uint16(clamp(rint_even(y), 0, 65535))
+pm = 23 (i16, l[0]&1):     uint16(int16(clamp(rint_even(y), -32768, 32767)))
+pm = 26 (f32):             float32(y)
 ```
 
 - `acc_u32` uses unsigned 32-bit two's-complement accumulation in portable C++

@@ -68,26 +68,34 @@ Build and test checks:
   -ffp-contract=off`): 0 warnings; SME2 + Metal 4 embedded `.metallib`.
 - Linux ARM64 (GCC 12.2, `arm64-neon`, same warning/FP flags): 0 warnings;
   `ctest` passes.
-- `make test`: synthetic C++ `.axir` unit tests and synthetic `.joint` Python /
-  ONNX / CLI tests (covering fused `ConvDrc`, stride-2 `continue_mode`,
-  `Stats` `ARGMAX`, `BILINEAR_RESIZE`, nested `kAsmBlockRepeat`, and multi-pool
-  `kAsmGather`) run without external model files.
+- `make test`: synthetic C++ `.axir` unit tests and synthetic `.joint` / `.neu`
+  Python, ONNX, and CLI tests (covering signed 16-bit and `conv_ftr_offset=0`
+  convolutions, `ConvInput.unpool`, `ConvCmd.yuv2bgr`, `ConvCmd.add_input`
+  `pm=24/25`, `ConvCmd.fp32_add_mode`, signed 8/16-bit `ConvDrc`, stride-2
+  `continue_mode`, FMA `INT8`/`INT16`/`UINT4` + FTZ + `Stats` `ARGMAX`,
+  `ResizeSubIP`, `BILINEAR_RESIZE`, `ExtractSubIp`, `TransposeSubIP`, nested
+  `kAsmBlockRepeat`, and multi-pool `kAsmGather`) run without external model
+  files.
 
 ### Supported Subset & Limitations
 
 - Supported: `CONV` (`8w8f`, `4w8f`, `2w8f`, `8w16f`, 1x1 / 3x3 / general /
-  grouped / depthwise / stride-aware `continue_mode` / fused post-pool /
-  `pm=20,23,26` / fused 16-piece `ConvDrc` activation LUTs), `MAXPOOL`,
-  `YUV_CCM` (NV12/NV21), `FMA` (4-channel crossbar, `Stats`
-  `SUM`/`MAX`/`ARGMAX`/`MIN`/`ARGMIN`, 16-piece `IDRC` LUTs, u8/u16/f32
-  outputs), `PACK`/`UNPACK`, `BGR_PACK`/`BGR_UNPACK`, `PADDING`, `BYTE_CROP`,
-  `AREA_RESIZE`, `BILINEAR_RESIZE`, `AFFINE`, multi-WBT weight banks,
+  grouped / depthwise / stride-aware `continue_mode` / `ConvInput.unpool` /
+  `ConvCmd.yuv2bgr` 8-bit and 16-bit NV12 / `ConvCmd.add_input` `pm=24,25`
+  `plus_mode=0..3` / `ConvCmd.fp32_add_mode=1..4` with subnormal FTZ /
+  `conv_ftr_offset=0,1` / fused post-pool / `pm=20,23,26` / signed and unsigned
+  16-bit outputs / fused signed and unsigned 8-bit and 16-bit `ConvDrc`
+  activation LUTs), `MAXPOOL`, `YUV_CCM` (NV12/NV21, Q12 8-bit and Q14 8/16-bit),
+  `FMA` (4-channel crossbar, `UINT4`/`UINT8`/`INT8`/`UINT16`/`INT16`/`FLOAT32`
+  inputs, `Stats` `SUM`/`MAX`/`ARGMAX`/`MIN`/`ARGMIN`, 16-piece `IDRC` LUTs,
+  `UINT8`/`INT8`/`UINT16`/`INT16`/`FLOAT32` outputs, 16-byte cycle `data_num`
+  grouping), `PACK`/`UNPACK`, `BGR_PACK`/`BGR_UNPACK`, `PADDING`, `BYTE_CROP`,
+  `EXTRACT`, `TRANSPOSE`, `AREA_RESIZE`, `BILINEAR_RESIZE`, `RESIZE`
+  (single-stage and two-stage area+bilinear), `AFFINE`, multi-WBT weight banks,
   single-part `.joint` (`part_0.neu`), and standalone `.neu`.
-- Not yet implemented: `ConvCmd.add_input` / `yuv2bgr` / `fp32_add_mode` /
-  `batch_w > 1` / signed 16-bit `Conv` and `ConvDrc` outputs in IR, non-bilinear
-  `resize`, `warp`, `remap`, `blend`, `itp`, `ydrc`, `bayer2rggb`, `haar`,
-  `transpose`, `extract`, 4-bit activations, FMA `int8`/`int16`
-  (`data_mode=2/4`) outputs, and multi-part CPU+NPU `.joint` archives
+- Not yet implemented: 4-bit Conv activations (`if_bit=4` / `output_bit=4`),
+  ISP-specific DMA SubIPs (`warp`, `remap`, `blend`, `itp`, `ydrc`,
+  `bayer2rggb`, `haar`), and multi-part CPU+NPU `.joint` archives
   (`part_1.axe` / `part_1.neu+`).
 
 ## Building

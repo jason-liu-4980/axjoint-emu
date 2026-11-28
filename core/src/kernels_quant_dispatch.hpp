@@ -25,6 +25,8 @@
             kernel<kQuantModeU8>(__VA_ARGS__);        \
         } else if (quant_mode == kQuantModeU16) {     \
             kernel<kQuantModeU16>(__VA_ARGS__);       \
+        } else if (quant_mode == kQuantModeI16) {     \
+            kernel<kQuantModeI16>(__VA_ARGS__);       \
         } else {                                      \
             kernel<kQuantModeF32>(__VA_ARGS__);       \
         }                                             \
@@ -34,6 +36,8 @@
     do {                                              \
         if (quant_mode == kQuantModeU16) {            \
             kernel<kQuantModeU16>(__VA_ARGS__);       \
+        } else if (quant_mode == kQuantModeI16) {     \
+            kernel<kQuantModeI16>(__VA_ARGS__);       \
         } else if (quant_mode == kQuantModeF32) {     \
             kernel<kQuantModeF32>(__VA_ARGS__);       \
         } else {                                      \

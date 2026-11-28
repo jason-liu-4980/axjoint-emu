@@ -25,9 +25,29 @@ namespace {
 // YUV 4:2:x chroma sample layout selector stored in `OP_YUV_CCM::i[4]`.
 constexpr int kChromaUvOrder = 0;
 
-constexpr int kFmaOutModeCopyF32 = 5;
 constexpr int kFmaOutModeU8 = 1;
+constexpr int kFmaOutModeI8 = 2;
 constexpr int kFmaOutModeU16 = 3;
+constexpr int kFmaOutModeI16 = 4;
+constexpr int kFmaOutModeCopyF32 = 5;
+
+inline float FlushSubnormalF32(float value) {
+    std::uint32_t bits = 0u;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7F800000u) == 0u && (bits & 0x007FFFFFu) != 0u) {
+        bits &= 0x80000000u;
+        std::memcpy(&value, &bits, sizeof(bits));
+    }
+    return value;
+}
+
+inline double QuantFmaQ16(float value) {
+    const double d = static_cast<double>(value);
+    if (std::isnan(d) || std::isinf(d)) {
+        return std::signbit(d) ? -65536.0 : 65535.0;
+    }
+    return std::clamp(RoundEvenF64(d), -65536.0, 65535.0);
+}
 
 // Crossbar-right operand codes.  0..3 are channel inputs, 4 is the stats
 // output, 6/7/11/12 are add/sub/mul/div, 13 is the IDRC LUT stage and 14 is a
@@ -58,6 +78,10 @@ void ExecYuvCcmOp(const ModelPlan& plan, ExecContext& context,
     const int height = op.i[2];
     const int width = op.i[3];
     const int chroma_format = op.i[4];
+    const int shift = (op.i[21] > 0) ? op.i[21] : 12;
+    const int qmax = (op.i[22] > 0) ? op.i[22] : 255;
+    const bool is_u16 = (op.out_dtype == axir::kDtypeU16);
+    const std::int64_t half_round = static_cast<std::int64_t>(1) << (shift - 1);
 
     std::int32_t matrix[4][3];
     for (int row = 0; row < 4; ++row) {
@@ -66,40 +90,100 @@ void ExecYuvCcmOp(const ModelPlan& plan, ExecContext& context,
         }
     }
     std::int32_t offset[4];
+    std::int64_t offset64[4];
     for (int row = 0; row < 4; ++row) {
-        offset[row] = op.i[17 + row] + 2048;
+        offset[row] = op.i[17 + row] + static_cast<std::int32_t>(half_round);
+        offset64[row] = static_cast<std::int64_t>(op.i[17 + row]) + half_round;
     }
 
     const int requested_threads = (height * width < 65536) ? 1 : num_threads;
+    const bool use_fast_q12_u8 = (!is_u16 && shift == 12 && qmax == 255);
     GlobalPool().ParallelFor(height, requested_threads,
                              [&](int begin, int end, int /*worker*/) {
         for (int row = begin; row < end; ++row) {
-            const std::uint8_t* y_row =
-                y_in + static_cast<std::size_t>(row) * width;
-            const std::uint8_t* uv_row =
-                uv_in + static_cast<std::size_t>(row >> 1) * width;
-            std::uint8_t* dst =
-                out + static_cast<std::size_t>(row) * width * 4u;
-            if (SimdYuvCcmRow(y_row, uv_row, dst, width, chroma_format, matrix,
-                              offset)) {
-                continue;
-            }
-            for (int col = 0; col < width; ++col) {
-                const std::int32_t luma = y_row[col];
-                const std::int32_t first = uv_row[col & ~1];
-                const std::int32_t second = uv_row[(col & ~1) + 1];
-                const std::int32_t u_sample =
-                    (chroma_format == kChromaUvOrder) ? first : second;
-                const std::int32_t v_sample =
-                    (chroma_format == kChromaUvOrder) ? second : first;
-                for (int channel = 0; channel < 4; ++channel) {
-                    const std::int32_t accumulated =
-                        matrix[channel][0] * luma +
-                        matrix[channel][1] * u_sample +
-                        matrix[channel][2] * v_sample + offset[channel];
-                    const std::int32_t value = accumulated >> 12;
-                    dst[col * 4 + channel] = static_cast<std::uint8_t>(
-                        std::clamp(value, 0, 255));
+            if (use_fast_q12_u8) {
+                const std::uint8_t* y_row =
+                    y_in + static_cast<std::size_t>(row) * width;
+                const std::uint8_t* uv_row =
+                    uv_in + static_cast<std::size_t>(row >> 1) * width;
+                std::uint8_t* dst =
+                    out + static_cast<std::size_t>(row) * width * 4u;
+                if (SimdYuvCcmRow(y_row, uv_row, dst, width, chroma_format, matrix,
+                                  offset)) {
+                    continue;
+                }
+                for (int col = 0; col < width; ++col) {
+                    const std::int32_t luma = y_row[col];
+                    const std::int32_t first = uv_row[col & ~1];
+                    const std::int32_t second = uv_row[(col & ~1) + 1];
+                    const std::int32_t u_sample =
+                        (chroma_format == kChromaUvOrder) ? first : second;
+                    const std::int32_t v_sample =
+                        (chroma_format == kChromaUvOrder) ? second : first;
+                    for (int channel = 0; channel < 4; ++channel) {
+                        const std::int32_t accumulated =
+                            matrix[channel][0] * luma +
+                            matrix[channel][1] * u_sample +
+                            matrix[channel][2] * v_sample + offset[channel];
+                        const std::int32_t value = accumulated >> 12;
+                        dst[col * 4 + channel] = static_cast<std::uint8_t>(
+                            std::clamp(value, 0, 255));
+                    }
+                }
+            } else if (is_u16) {
+                const std::uint16_t* y_row =
+                    reinterpret_cast<const std::uint16_t*>(y_in) +
+                    static_cast<std::size_t>(row) * width;
+                const std::uint16_t* uv_row =
+                    reinterpret_cast<const std::uint16_t*>(uv_in) +
+                    static_cast<std::size_t>(row >> 1) * width;
+                std::uint16_t* dst =
+                    reinterpret_cast<std::uint16_t*>(out) +
+                    static_cast<std::size_t>(row) * width * 4u;
+                for (int col = 0; col < width; ++col) {
+                    const std::int64_t luma = y_row[col];
+                    const std::int64_t first = uv_row[col & ~1];
+                    const std::int64_t second = uv_row[(col & ~1) + 1];
+                    const std::int64_t u_sample =
+                        (chroma_format == kChromaUvOrder) ? first : second;
+                    const std::int64_t v_sample =
+                        (chroma_format == kChromaUvOrder) ? second : first;
+                    for (int channel = 0; channel < 4; ++channel) {
+                        const std::int64_t accumulated =
+                            static_cast<std::int64_t>(matrix[channel][0]) * luma +
+                            static_cast<std::int64_t>(matrix[channel][1]) * u_sample +
+                            static_cast<std::int64_t>(matrix[channel][2]) * v_sample +
+                            offset64[channel];
+                        const std::int64_t value = accumulated >> shift;
+                        dst[col * 4 + channel] = static_cast<std::uint16_t>(
+                            std::clamp<std::int64_t>(value, 0, qmax));
+                    }
+                }
+            } else {
+                const std::uint8_t* y_row =
+                    y_in + static_cast<std::size_t>(row) * width;
+                const std::uint8_t* uv_row =
+                    uv_in + static_cast<std::size_t>(row >> 1) * width;
+                std::uint8_t* dst =
+                    out + static_cast<std::size_t>(row) * width * 4u;
+                for (int col = 0; col < width; ++col) {
+                    const std::int64_t luma = y_row[col];
+                    const std::int64_t first = uv_row[col & ~1];
+                    const std::int64_t second = uv_row[(col & ~1) + 1];
+                    const std::int64_t u_sample =
+                        (chroma_format == kChromaUvOrder) ? first : second;
+                    const std::int64_t v_sample =
+                        (chroma_format == kChromaUvOrder) ? second : first;
+                    for (int channel = 0; channel < 4; ++channel) {
+                        const std::int64_t accumulated =
+                            static_cast<std::int64_t>(matrix[channel][0]) * luma +
+                            static_cast<std::int64_t>(matrix[channel][1]) * u_sample +
+                            static_cast<std::int64_t>(matrix[channel][2]) * v_sample +
+                            offset64[channel];
+                        const std::int64_t value = accumulated >> shift;
+                        dst[col * 4 + channel] = static_cast<std::uint8_t>(
+                            std::clamp<std::int64_t>(value, 0, qmax));
+                    }
                 }
             }
         }
@@ -110,6 +194,8 @@ void ExecFmaOp(const ModelPlan& plan, ExecContext& context,
                const axir::OpDesc& op, std::uint8_t* out, int num_threads) {
     const float* channel_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
     int channel_len[4] = {0, 0, 0, 0};
+    const std::uint64_t fma_flags = static_cast<std::uint64_t>(op.l[0]);
+    const bool ftz = ((fma_flags >> 8u) & 1u) != 0u;
 
     for (int channel = 0; channel < 4; ++channel) {
         const int asm_index = op.i[channel];
@@ -121,14 +207,31 @@ void ExecFmaOp(const ModelPlan& plan, ExecContext& context,
         const int count = op.i[4 + channel];
         const int offset_index = op.i[8 + channel];
         const int offset_len = op.i[12 + channel];
-        if (offset_len > 0) {
+        const int decode_mode = static_cast<int>((fma_flags >> (2u * channel)) & 3u);
+        if (offset_len > 0 || decode_mode != 0 || ftz) {
             float* adjusted = reinterpret_cast<float*>(
                 context.fma_scratch[channel].ensure(static_cast<std::size_t>(count) *
                                                     sizeof(float)));
-            const float* offsets = plan.float_aux.data() + offset_index;
+            const float* offsets =
+                (offset_len > 0) ? (plan.float_aux.data() + offset_index) : nullptr;
             for (int index = 0; index < count; ++index) {
-                adjusted[index] = source[index] -
-                                  offsets[(index & 7) % offset_len];
+                float value = source[index];
+                if (decode_mode == 1 && value >= 128.0f) {
+                    value -= 256.0f;
+                } else if (decode_mode == 2 && value >= 32768.0f) {
+                    value -= 65536.0f;
+                } else if (decode_mode == 3) {
+                    const int byte_val = static_cast<int>(value);
+                    value = static_cast<float>(
+                        ((index & 1) == 0) ? (byte_val & 0xF) : ((byte_val >> 4) & 0xF));
+                }
+                if (ftz) {
+                    value = FlushSubnormalF32(value);
+                }
+                if (offsets != nullptr) {
+                    value -= offsets[(index & 7) % offset_len];
+                }
+                adjusted[index] = value;
             }
             source = adjusted;
         }
@@ -309,32 +412,38 @@ void ExecFmaOp(const ModelPlan& plan, ExecContext& context,
                     const int first = begin * 1024;
                     const int last = std::min(count, end * 1024);
                     const int block_len = last - first;
-                    if (!a_constant && !b_constant &&
+                    if (!ftz && !a_constant && !b_constant &&
                         SimdFmaBinop(right, dst + first, ptr_a + first,
                                      ptr_b + first, false, 0.0f, block_len)) {
                         return;
                     }
-                    if (!a_constant && b_constant && const_b_len == 1 &&
+                    if (!ftz && !a_constant && b_constant && const_b_len == 1 &&
                         SimdFmaBinop(right, dst + first, ptr_a + first, nullptr,
                                      true, const_b[0], block_len)) {
                         return;
                     }
                     for (int index = first; index < last; ++index) {
-                        const float value_a =
+                        float value_a =
                             a_constant ? const_a[index % const_a_len]
                                        : ptr_a[index];
-                        const float value_b =
+                        float value_b =
                             b_constant ? const_b[index % const_b_len]
                                        : ptr_b[index];
-                        if (right == kWireAdd) {
-                            dst[index] = value_a + value_b;
-                        } else if (right == kWireSub) {
-                            dst[index] = value_a - value_b;
-                        } else if (right == kWireMul) {
-                            dst[index] = value_a * value_b;
-                        } else {
-                            dst[index] = value_a / value_b;
+                        if (ftz) {
+                            value_a = FlushSubnormalF32(value_a);
+                            value_b = FlushSubnormalF32(value_b);
                         }
+                        float out_val = 0.0f;
+                        if (right == kWireAdd) {
+                            out_val = value_a + value_b;
+                        } else if (right == kWireSub) {
+                            out_val = value_a - value_b;
+                        } else if (right == kWireMul) {
+                            out_val = value_a * value_b;
+                        } else {
+                            out_val = value_a / value_b;
+                        }
+                        dst[index] = ftz ? FlushSubnormalF32(out_val) : out_val;
                     }
                 });
             result = {dst, count};
@@ -442,6 +551,15 @@ void ExecFmaOp(const ModelPlan& plan, ExecContext& context,
             std::memset(out + copy_count, 0,
                         static_cast<std::size_t>(target_len - copy_count));
         }
+    } else if (out_mode == kFmaOutModeI8) {
+        for (int index = 0; index < copy_count; ++index) {
+            const double q = std::clamp(QuantFmaQ16(source[index]), -128.0, 127.0);
+            out[index] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+        }
+        if (target_len > copy_count) {
+            std::memset(out + copy_count, 0,
+                        static_cast<std::size_t>(target_len - copy_count));
+        }
     } else if (out_mode == kFmaOutModeU16) {
         std::uint16_t* dst = reinterpret_cast<std::uint16_t*>(out);
         if (!SimdFmaQuantizeU16(dst, source, copy_count)) {
@@ -459,6 +577,17 @@ void ExecFmaOp(const ModelPlan& plan, ExecContext& context,
             std::memset(dst + copy_count, 0,
                         static_cast<std::size_t>(target_len - copy_count) *
                             sizeof(std::uint16_t));
+        }
+    } else if (out_mode == kFmaOutModeI16) {
+        std::int16_t* dst = reinterpret_cast<std::int16_t*>(out);
+        for (int index = 0; index < copy_count; ++index) {
+            const double q = std::clamp(QuantFmaQ16(source[index]), -32768.0, 32767.0);
+            dst[index] = static_cast<std::int16_t>(q);
+        }
+        if (target_len > copy_count) {
+            std::memset(dst + copy_count, 0,
+                        static_cast<std::size_t>(target_len - copy_count) *
+                            sizeof(std::int16_t));
         }
     }
 }

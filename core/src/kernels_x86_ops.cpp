@@ -152,6 +152,24 @@ void X86Avx2DepthwiseRowU8(const std::uint8_t* x_n, std::uint8_t* out_row,
                         _mm_store_si128(reinterpret_cast<__m128i*>(tail), p16);
                         std::memcpy(dst, tail, static_cast<std::size_t>(rem8) * 2u);
                     }
+                } else if (geometry.quant_mode == kQuantModeI16) {
+                    const __m256 yr = _mm256_min_ps(
+                        _mm256_max_ps(
+                            _mm256_round_ps(yf, _MM_FROUND_TO_NEAREST_INT |
+                                                    _MM_FROUND_NO_EXC),
+                            _mm256_set1_ps(-32768.0f)),
+                        _mm256_set1_ps(32767.0f));
+                    const __m256i yi = _mm256_cvtps_epi32(yr);
+                    const __m128i p16 =
+                        _mm_packs_epi32(_mm256_castsi256_si128(yi),
+                                        _mm256_extracti128_si256(yi, 1));
+                    if (rem8 >= 8) {
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), p16);
+                    } else {
+                        alignas(16) std::int16_t tail[8];
+                        _mm_store_si128(reinterpret_cast<__m128i*>(tail), p16);
+                        std::memcpy(dst, tail, static_cast<std::size_t>(rem8) * 2u);
+                    }
                 } else {
                     if (rem8 >= 8) {
                         _mm256_storeu_ps(reinterpret_cast<float*>(dst), yf);

@@ -74,6 +74,7 @@ void ConvDirectU8(const std::uint8_t* x, std::uint8_t* out,
                         static_cast<std::size_t>(oc_base / kOcBlock) *
                             geometry.weight_panel_bytes;
                     std::uint32_t accumulator[kOcBlock] = {};
+                    std::int64_t acc_x = 0;
 
                     for (int dy = 0; dy < geometry.kernel_h; ++dy) {
                         const int ih = ih0 + dy;
@@ -97,6 +98,9 @@ void ConvDirectU8(const std::uint8_t* x, std::uint8_t* out,
                                 const std::int32_t xv =
                                     in_bounds ? static_cast<std::int32_t>(pixel[kc])
                                               : static_cast<std::int32_t>(pad_value);
+                                if (geometry.ftr_offset0) {
+                                    acc_x += xv;
+                                }
                                 const int k = k_base + kc;
                                 const std::int8_t* weight_lane =
                                     panel + static_cast<std::size_t>((k >> 2) * 64 +
@@ -110,14 +114,27 @@ void ConvDirectU8(const std::uint8_t* x, std::uint8_t* out,
                         }
                     }
 
+                    const std::int64_t k_vol =
+                        static_cast<std::int64_t>(geometry.kernel_h) *
+                        geometry.kernel_w * geometry.channels_per_group;
                     for (int lane = 0; lane < lanes; ++lane) {
                         const int oc = oc_base + lane;
-                        const std::uint32_t doubled = accumulator[lane] << 1u;
-                        const std::int32_t shifted = static_cast<std::int32_t>(
-                            doubled + static_cast<std::uint32_t>(offset_group[oc]));
-                        const float value = static_cast<float>(shifted) *
-                                                scale_group[oc] +
-                                            bias_group[oc];
+                        float af = 0.0f;
+                        if (geometry.ftr_offset0) {
+                            const std::int64_t acc_s = static_cast<std::int64_t>(
+                                static_cast<std::int32_t>(accumulator[lane]));
+                            const std::int64_t acc_full =
+                                4 * acc_s + 2 * acc_x +
+                                2 * static_cast<std::int64_t>(offset_group[oc]) -
+                                k_vol * 255;
+                            af = static_cast<float>(acc_full / 2);
+                        } else {
+                            const std::uint32_t doubled = accumulator[lane] << 1u;
+                            const std::int32_t shifted = static_cast<std::int32_t>(
+                                doubled + static_cast<std::uint32_t>(offset_group[oc]));
+                            af = static_cast<float>(shifted);
+                        }
+                        const float value = af * scale_group[oc] + bias_group[oc];
                         StoreQuantized(
                             out_group + static_cast<std::size_t>(oc) *
                                             static_cast<std::size_t>(geometry.out_bpe),
@@ -178,6 +195,7 @@ void ConvDirectU16(const std::uint16_t* x, std::uint8_t* out,
                             geometry.weight_panel_bytes;
                     std::uint32_t acc_high[kOcBlock] = {};
                     std::uint32_t acc_low[kOcBlock] = {};
+                    std::int64_t acc_x = 0;
 
                     for (int dy = 0; dy < geometry.kernel_h; ++dy) {
                         const int ih = ih0 + dy;
@@ -200,6 +218,9 @@ void ConvDirectU16(const std::uint16_t* x, std::uint8_t* out,
                             for (int kc = 0; kc < geometry.channels_per_group; ++kc) {
                                 const std::uint16_t sample =
                                     in_bounds ? pixel[kc] : pad_value;
+                                if (geometry.ftr_offset0) {
+                                    acc_x += static_cast<std::int64_t>(sample);
+                                }
                                 const std::int32_t high =
                                     static_cast<std::int32_t>(sample >> 8);
                                 const std::int32_t low =
@@ -221,6 +242,9 @@ void ConvDirectU16(const std::uint16_t* x, std::uint8_t* out,
                         }
                     }
 
+                    const std::int64_t k_vol =
+                        static_cast<std::int64_t>(geometry.kernel_h) *
+                        geometry.kernel_w * geometry.channels_per_group;
                     for (int lane = 0; lane < lanes; ++lane) {
                         const int oc = oc_base + lane;
                         const std::int64_t combined =
@@ -229,7 +253,12 @@ void ConvDirectU16(const std::uint16_t* x, std::uint8_t* out,
                              << 8) +
                             static_cast<std::int64_t>(
                                 static_cast<std::int32_t>(acc_low[lane]));
-                        const std::int64_t shifted = 2 * combined + offset_group[oc];
+                        const std::int64_t shifted =
+                            geometry.ftr_offset0
+                                ? ((4 * combined + 2 * acc_x +
+                                    2 * offset_group[oc] - k_vol * 65535) /
+                                   2)
+                                : (2 * combined + offset_group[oc]);
                         const float value = static_cast<float>(shifted) *
                                                 scale_group[oc] +
                                             bias_group[oc];
@@ -440,11 +469,19 @@ void ExecConvOp(const ModelPlan& plan, ExecContext& context,
     const float* bias = reinterpret_cast<const float*>(plan.BlobPtr(op.i[28]));
     const std::uint8_t* offset_bytes = plan.BlobPtr(op.i[29]);
 
-    geometry.quant_mode = quant_mode;
+    const bool oftr_signed = (static_cast<std::uint64_t>(op.l[0]) & 1u) != 0u;
+    const bool ftr_offset0 = (static_cast<std::uint64_t>(op.l[0]) & 2u) != 0u;
+    geometry.quant_mode =
+        (quant_mode == kQuantModeU16 && oftr_signed) ? kQuantModeI16 : quant_mode;
+    geometry.ftr_offset0 = ftr_offset0;
     geometry.qmax = QuantMax(out_bit);
-    geometry.out_bpe = (quant_mode == kQuantModeU8)
-                           ? 1
-                           : ((quant_mode == kQuantModeU16) ? 2 : 4);
+    geometry.out_bpe =
+        (geometry.quant_mode == kQuantModeU8)
+            ? 1
+            : ((geometry.quant_mode == kQuantModeU16 ||
+                geometry.quant_mode == kQuantModeI16)
+                   ? 2
+                   : 4);
     const bool has_pool = (quant_mode == kQuantModeU8 && (pool_h > 1 || pool_w > 1));
     std::uint8_t* conv_out =
         has_pool
@@ -473,7 +510,8 @@ void ExecConvOp(const ModelPlan& plan, ExecContext& context,
             static_cast<std::size_t>(geometry.out_ch_pad16 / 16) *
             geometry.weight_panel_bytes;
 
-        if (!TryExecConvSimd(geometry, x_ptr, conv_out, weights, offset_bytes,
+        if (geometry.ftr_offset0 ||
+            !TryExecConvSimd(geometry, x_ptr, conv_out, weights, offset_bytes,
                              scale, bias, pad_raw, if_bit, context,
                              num_threads)) {
             if (if_bit == 8) {

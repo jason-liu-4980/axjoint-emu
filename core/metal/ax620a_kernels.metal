@@ -318,6 +318,9 @@ kernel void mpp_conv_t(
                     } else if (p.pm == 23) {
                         float r = clamp(rint(yf), 0.0f, 65535.0f);
                         ((device uint16_t*)y)[dst_idx] = uint16_t(r);
+                    } else if (p.pm == 230) {
+                        float r = clamp(rint(yf), -32768.0f, 32767.0f);
+                        ((device int16_t*)y)[dst_idx] = int16_t(r);
                     } else {
                         ((device float*)y)[dst_idx] = yf;
                     }
@@ -351,7 +354,7 @@ INST_MPP("mpp_1x1_s11", 1, 1, 1, 1, 32, 1)
 // Generic fallback conv (3D grid)
 struct GenericConvParams {
     int N, H, W, C, OH, OW, OC_g, out_ch, C_g, c_off, oc_base;
-    int kh, kw, sh, sw, pt, pl, pm;
+    int kh, kw, sh, sw, pt, pl, pm, ftr_offset0;
     uint32_t pv_raw;
     float qmax;
 };
@@ -374,6 +377,7 @@ kernel void k_conv_generic_u8(
     split_nh(nh, p.N, p.OH, n, oh);
 
     int32_t acc = 0;
+    int64_t acc_x = 0;
     int ih0 = oh * p.sh - p.pt;
     int iw0 = ow * p.sw - p.pl;
     int32_t pv = int32_t(p.pv_raw & 0xFFu);
@@ -387,21 +391,33 @@ kernel void k_conv_generic_u8(
             if (inb) {
                 size_t x_base = ((size_t(n) * p.H + ih) * p.W + iw) * p.C + p.c_off;
                 for (int c = 0; c < p.C_g; ++c) {
-                    acc += int32_t(x[x_base + c]) * int32_t(w[w_base + size_t(c) * p.OC_g]);
+                    int32_t xv = int32_t(x[x_base + c]);
+                    acc += xv * int32_t(w[w_base + size_t(c) * p.OC_g]);
+                    if (p.ftr_offset0 != 0) acc_x += int64_t(xv);
                 }
             } else {
                 for (int c = 0; c < p.C_g; ++c) {
                     acc += pv * int32_t(w[w_base + size_t(c) * p.OC_g]);
                 }
+                if (p.ftr_offset0 != 0) acc_x += int64_t(pv) * int64_t(p.C_g);
             }
         }
     }
-    int32_t ah = (acc << 1) + off32[oc];
-    float prod = float(ah) * sc[oc];
+    float af;
+    if (p.ftr_offset0 != 0) {
+        int64_t k_vol = int64_t(p.kh) * int64_t(p.kw) * int64_t(p.C_g);
+        int64_t acc_full = 4 * int64_t(acc) + 2 * acc_x + 2 * int64_t(off32[oc]) - k_vol * 255;
+        af = float(acc_full / 2);
+    } else {
+        int32_t ah = (acc << 1) + off32[oc];
+        af = float(ah);
+    }
+    float prod = af * sc[oc];
     float yf = prod + bi[oc];
     size_t dst_idx = (size_t(nh) * p.OW + ow) * p.out_ch + (p.oc_base + oc);
     if (p.pm == 20) y[dst_idx] = uint8_t(clamp(rint(yf), 0.0f, p.qmax));
     else if (p.pm == 23) ((device uint16_t*)y)[dst_idx] = uint16_t(clamp(rint(yf), 0.0f, 65535.0f));
+    else if (p.pm == 230) ((device int16_t*)y)[dst_idx] = int16_t(clamp(rint(yf), -32768.0f, 32767.0f));
     else ((device float*)y)[dst_idx] = yf;
 }
 
@@ -423,6 +439,7 @@ kernel void k_conv_generic_u16(
     split_nh(nh, p.N, p.OH, n, oh);
 
     int64_t acc = 0;
+    int64_t acc_x = 0;
     int ih0 = oh * p.sh - p.pt;
     int iw0 = ow * p.sw - p.pl;
     int64_t pv16 = int64_t(p.pv_raw & 0xFFFFu);
@@ -436,21 +453,31 @@ kernel void k_conv_generic_u16(
             if (inb) {
                 size_t x_base = ((size_t(n) * p.H + ih) * p.W + iw) * p.C + p.c_off;
                 for (int c = 0; c < p.C_g; ++c) {
-                    acc += int64_t(x[x_base + c]) * int64_t(w[w_base + size_t(c) * p.OC_g]);
+                    int64_t xv = int64_t(x[x_base + c]);
+                    acc += xv * int64_t(w[w_base + size_t(c) * p.OC_g]);
+                    if (p.ftr_offset0 != 0) acc_x += xv;
                 }
             } else {
                 for (int c = 0; c < p.C_g; ++c) {
                     acc += pv16 * int64_t(w[w_base + size_t(c) * p.OC_g]);
                 }
+                if (p.ftr_offset0 != 0) acc_x += pv16 * int64_t(p.C_g);
             }
         }
     }
-    int64_t ah = (acc << 1) + off64[oc];
+    int64_t ah;
+    if (p.ftr_offset0 != 0) {
+        int64_t k_vol = int64_t(p.kh) * int64_t(p.kw) * int64_t(p.C_g);
+        ah = (4 * acc + 2 * acc_x + 2 * off64[oc] - k_vol * 65535) / 2;
+    } else {
+        ah = (acc << 1) + off64[oc];
+    }
     float prod = float(ah) * sc[oc];
     float yf = prod + bi[oc];
     size_t dst_idx = (size_t(nh) * p.OW + ow) * p.out_ch + (p.oc_base + oc);
     if (p.pm == 20) y[dst_idx] = uint8_t(clamp(rint(yf), 0.0f, p.qmax));
     else if (p.pm == 23) ((device uint16_t*)y)[dst_idx] = uint16_t(clamp(rint(yf), 0.0f, 65535.0f));
+    else if (p.pm == 230) ((device int16_t*)y)[dst_idx] = int16_t(clamp(rint(yf), -32768.0f, 32767.0f));
     else ((device float*)y)[dst_idx] = yf;
 }
 
@@ -502,6 +529,7 @@ kernel void k_conv_dw_u8(
     size_t dst_idx = (size_t(nh) * p.OW + ow) * p.C + c;
     if (p.pm == 20) y[dst_idx] = uint8_t(clamp(rint(yf), 0.0f, p.qmax));
     else if (p.pm == 23) ((device uint16_t*)y)[dst_idx] = uint16_t(clamp(rint(yf), 0.0f, 65535.0f));
+    else if (p.pm == 230) ((device int16_t*)y)[dst_idx] = int16_t(clamp(rint(yf), -32768.0f, 32767.0f));
     else ((device float*)y)[dst_idx] = yf;
 }
 
@@ -550,6 +578,8 @@ kernel void k_conv_dw_u8_v4(
         ((device uchar4*)y)[dst_v4] = uchar4(clamp(rint(yf), float4(0.0f), float4(p.qmax)));
     } else if (p.pm == 23) {
         ((device ushort4*)y)[dst_v4] = ushort4(clamp(rint(yf), float4(0.0f), float4(65535.0f)));
+    } else if (p.pm == 230) {
+        ((device short4*)y)[dst_v4] = short4(clamp(rint(yf), float4(-32768.0f), float4(32767.0f)));
     } else {
         ((device float4*)y)[dst_v4] = yf;
     }
@@ -609,10 +639,10 @@ kernel void k_maxpool_u8_v4(
     y[(size_t(nh) * p.OW + ow) * C4 + c4] = mv;
 }
 
-// 5. 2D Zero-Division YUV_CCM (NV12/NV21 -> Q12 4-channel)
+// 5. 2D Zero-Division YUV_CCM (NV12/NV21 -> Q12/Q14 4-channel, 8/16-bit)
 
 struct YuvParams {
-    int H, W, fmt;
+    int H, W, fmt, shift, qmax, is_u16;
     int32_t M[12];
     int32_t O[4];
 };
@@ -620,7 +650,7 @@ struct YuvParams {
 kernel void k_yuv_ccm(
     device const uint8_t* y_in  [[buffer(0)]],
     device const uint8_t* uv_in [[buffer(1)]],
-    device uchar4*        out   [[buffer(2)]],
+    device uint8_t*       out   [[buffer(2)]],
     constant YuvParams&   p     [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -628,28 +658,53 @@ kernel void k_yuv_ccm(
     int r = int(gid.y);
     if (x >= p.W || r >= p.H) return;
     size_t idx = size_t(r) * p.W + x;
-    int32_t yv  = int32_t(y_in[idx]);
     size_t uv_off = size_t(r >> 1) * p.W + (x & ~1);
-    int32_t uv0 = int32_t(uv_in[uv_off]);
-    int32_t uv1 = int32_t(uv_in[uv_off + 1]);
-    int32_t u = (p.fmt == 0) ? uv0 : uv1;
-    int32_t v = (p.fmt == 0) ? uv1 : uv0;
+    int64_t yv, uv0, uv1;
+    if (p.is_u16 != 0) {
+        device const uint16_t* y16  = (device const uint16_t*)y_in;
+        device const uint16_t* uv16 = (device const uint16_t*)uv_in;
+        yv  = int64_t(y16[idx]);
+        uv0 = int64_t(uv16[uv_off]);
+        uv1 = int64_t(uv16[uv_off + 1]);
+    } else {
+        yv  = int64_t(y_in[idx]);
+        uv0 = int64_t(uv_in[uv_off]);
+        uv1 = int64_t(uv_in[uv_off + 1]);
+    }
+    int64_t u = (p.fmt == 0) ? uv0 : uv1;
+    int64_t v = (p.fmt == 0) ? uv1 : uv0;
 
-    int32_t c0 = (p.M[0] * yv + p.M[1] * u + p.M[2]  * v + p.O[0]) >> 12;
-    int32_t c1 = (p.M[3] * yv + p.M[4] * u + p.M[5]  * v + p.O[1]) >> 12;
-    int32_t c2 = (p.M[6] * yv + p.M[7] * u + p.M[8]  * v + p.O[2]) >> 12;
-    int32_t c3 = (p.M[9] * yv + p.M[10]* u + p.M[11] * v + p.O[3]) >> 12;
-
-    out[idx] = uchar4(
-        uint8_t(clamp(c0, 0, 255)),
-        uint8_t(clamp(c1, 0, 255)),
-        uint8_t(clamp(c2, 0, 255)),
-        uint8_t(clamp(c3, 0, 255)));
+    int64_t c0 = (int64_t(p.M[0]) * yv + int64_t(p.M[1]) * u + int64_t(p.M[2])  * v + int64_t(p.O[0])) >> p.shift;
+    int64_t c1 = (int64_t(p.M[3]) * yv + int64_t(p.M[4]) * u + int64_t(p.M[5])  * v + int64_t(p.O[1])) >> p.shift;
+    int64_t c2 = (int64_t(p.M[6]) * yv + int64_t(p.M[7]) * u + int64_t(p.M[8])  * v + int64_t(p.O[2])) >> p.shift;
+    int64_t c3 = (int64_t(p.M[9]) * yv + int64_t(p.M[10])* u + int64_t(p.M[11]) * v + int64_t(p.O[3])) >> p.shift;
+    int64_t qm = int64_t(p.qmax);
+    if (p.is_u16 != 0) {
+        ((device ushort4*)out)[idx] = ushort4(
+            uint16_t(clamp(c0, int64_t(0), qm)),
+            uint16_t(clamp(c1, int64_t(0), qm)),
+            uint16_t(clamp(c2, int64_t(0), qm)),
+            uint16_t(clamp(c3, int64_t(0), qm)));
+    } else {
+        ((device uchar4*)out)[idx] = uchar4(
+            uint8_t(clamp(c0, int64_t(0), qm)),
+            uint8_t(clamp(c1, int64_t(0), qm)),
+            uint8_t(clamp(c2, int64_t(0), qm)),
+            uint8_t(clamp(c3, int64_t(0), qm)));
+    }
 }
 
 // 6. FMA SubIP Kernels (32-bit indices, fast scalar-const path)
 
-struct FmaOffParams { int n, off_len; };
+inline float flush_subnormal_f32(float x) {
+    uint u = as_type<uint>(x);
+    if ((u & 0x7F800000u) == 0u && (u & 0x007FFFFFu) != 0u) {
+        return as_type<float>(u & 0x80000000u);
+    }
+    return x;
+}
+
+struct FmaOffParams { int n, off_len, decode_mode, ftz; };
 
 kernel void k_fma_sub_off(
     device const float* src  [[buffer(0)]],
@@ -659,7 +714,22 @@ kernel void k_fma_sub_off(
     uint gid [[thread_position_in_grid]])
 {
     if (int(gid) >= p.n) return;
-    dst[gid] = src[gid] - offs[(gid & 7u) % uint(p.off_len)];
+    float v = src[gid];
+    if (p.decode_mode == 1 && v >= 128.0f) {
+        v -= 256.0f;
+    } else if (p.decode_mode == 2 && v >= 32768.0f) {
+        v -= 65536.0f;
+    } else if (p.decode_mode == 3) {
+        int b = int(v);
+        v = float(((gid & 1u) == 0u) ? (b & 15) : ((b >> 4) & 15));
+    }
+    if (p.ftz != 0) {
+        v = flush_subnormal_f32(v);
+    }
+    if (p.off_len > 0) {
+        v -= offs[(gid & 7u) % uint(p.off_len)];
+    }
+    dst[gid] = v;
 }
 
 struct FmaStatsParams {
@@ -725,7 +795,7 @@ kernel void k_fma_stats(
 struct FmaBinopParams {
     int n, op_code;
     int a_const, b_const;
-    int cal, cbl;
+    int cal, cbl, ftz;
 };
 
 kernel void k_fma_binop(
@@ -738,11 +808,16 @@ kernel void k_fma_binop(
     if (int(gid) >= p.n) return;
     float va = (p.a_const != 0) ? ((p.cal == 1) ? pa[0] : pa[gid % uint(p.cal)]) : pa[gid];
     float vb = (p.b_const != 0) ? ((p.cbl == 1) ? pb[0] : pb[gid % uint(p.cbl)]) : pb[gid];
+    if (p.ftz != 0) {
+        va = flush_subnormal_f32(va);
+        vb = flush_subnormal_f32(vb);
+    }
     float res;
     if (p.op_code == 6)       res = va + vb;
     else if (p.op_code == 7)  res = va - vb;
     else if (p.op_code == 11) res = va * vb;
     else                      res = va / vb;
+    if (p.ftz != 0) res = flush_subnormal_f32(res);
     dst[gid] = res;
 }
 
@@ -793,6 +868,19 @@ kernel void k_fma_out(
         } else {
             out[i] = 0;
         }
+    } else if (p.out_mode == 2) {
+        if (i < p.n_copy) {
+            float v = y_ptr[i];
+            float yr;
+            if (isnan(v) || isinf(v)) {
+                yr = signbit(v) ? -128.0f : 127.0f;
+            } else {
+                yr = clamp(rint(v), -128.0f, 127.0f);
+            }
+            out[i] = as_type<uint8_t>(int8_t(yr));
+        } else {
+            out[i] = 0;
+        }
     } else if (p.out_mode == 3) {
         if (i < p.n_copy) {
             float yr = rint(y_ptr[i]);
@@ -801,6 +889,19 @@ kernel void k_fma_out(
             ((device uint16_t*)out)[i] = uint16_t(yr);
         } else {
             ((device uint16_t*)out)[i] = 0;
+        }
+    } else if (p.out_mode == 4) {
+        if (i < p.n_copy) {
+            float v = y_ptr[i];
+            float yr;
+            if (isnan(v) || isinf(v)) {
+                yr = signbit(v) ? -32768.0f : 32767.0f;
+            } else {
+                yr = clamp(rint(v), -32768.0f, 32767.0f);
+            }
+            ((device int16_t*)out)[i] = int16_t(yr);
+        } else {
+            ((device int16_t*)out)[i] = 0;
         }
     }
 }

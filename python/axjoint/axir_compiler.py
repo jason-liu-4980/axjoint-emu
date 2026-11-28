@@ -123,11 +123,13 @@ def _const_array_for_dtype(offs_i32: np.ndarray, dst_dtype: int) -> np.ndarray:
 
 
 def _build_idrc_lut65536(idrc_cfg: Tuple[int, bool, bool, int, bytes, bytes, bytes]) -> np.ndarray:
-    _, _, out_sign, _, starts_b, steps_b, lut_b = idrc_cfg
+    _, in_sign, out_sign, lut_type, starts_b, steps_b, lut_b = idrc_cfg
     starts = np.frombuffer(starts_b, dtype=np.int64)
     steps = np.frombuffer(steps_b, dtype=np.int64)
     lut = np.frombuffer(lut_b, dtype=np.int64)
     x_u16 = np.arange(65536, dtype=np.int64)
+    if lut_type in (4, 5) and in_sign:
+        x_u16 = x_u16 ^ 0x8000
     piece = np.searchsorted(starts, x_u16, side="right") - 1
     below_min = piece < 0
     piece = np.clip(piece, 0, 15)
@@ -141,6 +143,11 @@ def _build_idrc_lut65536(idrc_cfg: Tuple[int, bool, bool, int, bytes, bytes, byt
     y_interp = (lut[idx] * (65536 - frac) + lut[idx + 1] * frac + 0x8000) >> 16
     y_overflow = lut[16 * piece + 16]
     y_u16 = np.where(sub > 15, y_overflow, y_interp)
+    if lut_type in (4, 5):
+        if out_sign:
+            y_u16 = y_u16 ^ 0x8000
+        mask = 0xFFFF if lut_type == 4 else 0xFF
+        return np.ascontiguousarray((y_u16 & mask).astype("<f4"))
     if out_sign:
         return np.ascontiguousarray((y_u16 ^ 0x8000).astype(np.uint16).view(np.int16).astype("<f4"))
     return np.ascontiguousarray(y_u16.astype(np.uint16).astype("<f4"))
@@ -764,7 +771,7 @@ class AxirBuilder:
                 w_i64 = op.w_c.astype(np.int64)  # (out_ch, c_g, kh, kw)
                 sum_wc = w_i64.sum(axis=(1, 2, 3))  # (out_ch,)
 
-                is_dw = (group == C and C > 1 and out_ch == C and op.if_bit == 8)
+                is_dw = (group == C and C > 1 and out_ch == C and op.if_bit == 8 and not op.ftr_offset0)
                 if is_dw:
                     wlayout = WL_DW_HWC
                     c_pad16 = ((C + 15) // 16) * 16
@@ -827,6 +834,7 @@ class AxirBuilder:
                 ival[23], ival[24] = int(op.lp), int(op.pp)
                 ival[25] = wlayout
                 ival[26], ival[27], ival[28], ival[29] = w_bid, sc_bid, bi_bid, off_bid
+                lval[0] = (1 if op.oftr_signed else 0) | (2 if op.ftr_offset0 else 0)
 
             elif isinstance(op, IRMaxPool):
                 op_type = OP_MAXPOOL
@@ -839,8 +847,9 @@ class AxirBuilder:
 
             elif isinstance(op, IRYuvCcm):
                 op_type = OP_YUV_CCM
-                y_asm = self.build_asm(op.y_n, op.y_o, DTYPE_U8)
-                uv_asm = self.build_asm(op.uv_n, op.uv_o, DTYPE_U8)
+                yuv_in_dt = DTYPE_U16 if op.bit == 16 else DTYPE_U8
+                y_asm = self.build_asm(op.y_n, op.y_o, yuv_in_dt)
+                uv_asm = self.build_asm(op.uv_n, op.uv_o, yuv_in_dt)
                 used_slots.update(self.asm_src_slots[y_asm])
                 used_slots.update(self.asm_src_slots[uv_asm])
                 H, W = op.y_n.shape
@@ -855,9 +864,12 @@ class AxirBuilder:
                         idx_m += 1
                 for r in range(4):
                     ival[17 + r] = int(O_i32[r])
+                ival[21] = int(op.shift)
+                ival[22] = (1 << int(op.bit)) - 1
 
             elif isinstance(op, IRFma):
                 op_type = OP_FMA
+                fma_flags = 0
                 for ci in range(4):
                     ch = op.ch_inputs[ci]
                     if ch is None:
@@ -877,6 +889,12 @@ class AxirBuilder:
                         else:
                             ival[8 + ci] = 0
                             ival[12 + ci] = 0
+                        dm = op.ch_in_modes[ci]
+                        dec_code = 1 if dm == 2 else (2 if dm == 4 else (3 if dm == 0 else 0))
+                        fma_flags |= dec_code << (2 * ci)
+                if op.ftz:
+                    fma_flags |= 1 << 8
+                lval[0] = fma_flags
 
                 if op.stats_cfg is not None:
                     gl, times, do_abs, method, scale, pix_rep = op.stats_cfg
@@ -888,12 +906,12 @@ class AxirBuilder:
                     ival[16] = 0
 
                 if op.idrc_cfg is not None:
-                    exp_off, in_sign, _, _, _, _, _ = op.idrc_cfg
+                    exp_off, in_sign, _, lut_type, _, _, _ = op.idrc_cfg
                     lut_tbl = _build_idrc_lut65536(op.idrc_cfg)
                     lut_bid = self.add_blob(lut_tbl.tobytes())
                     ival[23] = 1
                     ival[24] = int(exp_off)
-                    ival[25] = 1 if in_sign else 0
+                    ival[25] = 0 if lut_type in (4, 5) else (1 if in_sign else 0)
                     ival[26] = lut_bid
                 else:
                     ival[23] = 0
@@ -980,7 +998,7 @@ class AxirBuilder:
         # Build OutputDescs and mark their dependencies alive through num_slots
         out_descs_bytes: List[bytes] = []
         for out in c.outputs:
-            out_dt = DTYPE_U8 if out.is_u8 else DTYPE_F32
+            out_dt = _bpe_to_dtype(out.out_bpe)
             asm_idx = self.build_asm(out.nids, out.offs, out_dt)
             for s in self.asm_src_slots[asm_idx]:
                 last_use[s] = num_slots

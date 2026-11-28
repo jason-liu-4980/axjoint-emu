@@ -415,7 +415,187 @@ def _subip_bgr_unpack(data: bytearray, cfg: Any) -> bytearray:
     return bytearray(np.ascontiguousarray(arr[:, : 3 * elem_b]).tobytes())
 
 
-def _subip_area_resize(data: bytearray, cfg: Any) -> bytearray:
+def _lower_resize_subip(cfg: Any) -> List[Tuple[str, Any]]:
+    """Lower ResizeSubIP into one or two hardware SubIP configs (bilinear and/or area)."""
+    from .wire_pb import AreaResizeSubIP, BilinearResizeSubIP
+
+    wr = float(np.float32(cfg.resize_w_ratio))
+    hr = float(np.float32(cfg.resize_h_ratio))
+    signed = bool(cfg.resize_signed)
+    if wr > 0.5 and hr > 0.5:
+        br = BilinearResizeSubIP()
+        br.resize_ch = int(cfg.resize_ch)
+        br.resize_bit = 16
+        br.resize_w_ratio = wr
+        br.resize_h_ratio = hr
+        br.resize_in_signed = signed
+        br.resize_out_signed = signed
+        br.resize_in_w = int(cfg.resize_in_w)
+        br.resize_in_h = int(cfg.resize_in_h)
+        br.resize_out_w = int(cfg.resize_out_w)
+        br.resize_out_h = int(cfg.resize_out_h)
+        br.resize_context_ilc_range = list(cfg.resize_context_ilc_range)
+        br.resize_context_olc_range = list(cfg.resize_context_olc_range)
+        br.resize_context_tot_ilc = int(cfg.resize_context_tot_ilc)
+        br.resize_context_tot_olc = int(cfg.resize_context_tot_olc)
+        br.align_centers = bool(cfg.align_centers)
+        br.resize_w_offset = 0
+        br.resize_h_offset = 0
+        br.resize_context_icc_range = list(cfg.resize_context_icc_range)
+        br.resize_context_occ_range = list(cfg.resize_context_occ_range)
+        br.resize_context_tot_icc = int(cfg.resize_context_tot_icc)
+        br.resize_context_tot_occ = int(cfg.resize_context_tot_occ)
+        return [("bilinear_resize", br)]
+
+    pow2_ratios = (0.5, 0.25, 0.125, 0.0625)
+    if wr in pow2_ratios and hr in pow2_ratios:
+        ar = AreaResizeSubIP()
+        ar.resize_ch = int(cfg.resize_ch)
+        ar.resize_bit = 16
+        ar.resize_w_ratio = wr
+        ar.resize_h_ratio = hr
+        ar.resize_in_signed = signed
+        ar.resize_out_signed = signed
+        ar.resize_in_w = int(cfg.resize_in_w)
+        ar.resize_in_h = int(cfg.resize_in_h)
+        ar.resize_out_w = int(cfg.resize_out_w)
+        ar.resize_out_h = int(cfg.resize_out_h)
+        return [("area_resize", ar)]
+
+    def _inter_dim(in_d: int, out_d: int) -> int:
+        q = in_d // out_d
+        if q <= 1:
+            return out_d
+        if q <= 3:
+            return 2 * out_d
+        if q <= 7:
+            return 4 * out_d
+        if q <= 15:
+            return 8 * out_d
+        if q < 32:
+            return 16 * out_d
+        return out_d
+
+    in_w = int(cfg.resize_in_w)
+    in_h = int(cfg.resize_in_h)
+    out_w = int(cfg.resize_out_w)
+    out_h = int(cfg.resize_out_h)
+    inter_w = _inter_dim(in_w, out_w)
+    inter_h = _inter_dim(in_h, out_h)
+
+    br = BilinearResizeSubIP()
+    br.resize_ch = int(cfg.resize_ch)
+    br.resize_bit = 16
+    br.resize_w_ratio = float(np.float32(float(inter_w) / float(in_w)))
+    br.resize_h_ratio = float(np.float32(float(inter_h) / float(in_h)))
+    br.resize_in_signed = signed
+    br.resize_out_signed = signed
+    br.resize_in_w = in_w
+    br.resize_in_h = in_h
+    br.resize_out_w = inter_w
+    br.resize_out_h = inter_h
+    br.resize_context_ilc_range = list(cfg.resize_context_ilc_range)
+    br.resize_context_olc_range = list(cfg.resize_context_olc_range)
+    br.resize_context_tot_ilc = int(cfg.resize_context_tot_ilc)
+    br.resize_context_tot_olc = int(cfg.resize_context_tot_olc)
+    br.align_centers = False
+    br.resize_w_offset = 0
+    br.resize_h_offset = 0
+
+    ar = AreaResizeSubIP()
+    ar.resize_ch = int(cfg.resize_ch)
+    ar.resize_bit = 16
+    ar.resize_w_ratio = float(np.float32(float(out_w) / float(inter_w)))
+    ar.resize_h_ratio = float(np.float32(float(out_h) / float(inter_h)))
+    ar.resize_in_signed = signed
+    ar.resize_out_signed = signed
+    ar.resize_in_w = inter_w
+    ar.resize_in_h = inter_h
+    ar.resize_out_w = out_w
+    ar.resize_out_h = out_h
+    return [("bilinear_resize", br), ("area_resize", ar)]
+
+
+def _subip_extract(data: bytearray, cfg: Any, in_stride: int, n_lines: int) -> Tuple[bytearray, int, int]:
+    """Bit-exact DMA ExtractSubIp: select [pos_idx*out_byte : (pos_idx+1)*out_byte] per in_byte chunk."""
+    in_byte = int(cfg.in_byte)
+    out_byte = int(cfg.out_byte)
+    pos_idx = int(cfg.pos) // out_byte
+    if in_byte not in (2, 4, 8, 16) or out_byte not in (1, 2, 4, 8) or out_byte >= in_byte:
+        raise NotImplementedError(f"Unsupported extract in_byte={in_byte} out_byte={out_byte}")
+    ratio = in_byte // out_byte
+    if ratio not in (2, 4, 8, 16) or not (0 <= pos_idx < ratio):
+        raise NotImplementedError(f"Unsupported extract ratio={ratio} pos_idx={pos_idx}")
+
+    if in_stride <= 0 or n_lines <= 0 or in_stride * n_lines != len(data):
+        in_stride = len(data)
+        n_lines = 1
+    in_cycles = (in_stride + 15) // 16
+    n_chunks = (in_cycles * 16) // in_byte
+    out_valid = n_chunks * out_byte
+    out_stride = ((out_valid + 15) // 16) * 16
+
+    src = np.frombuffer(data, dtype=np.uint8).reshape(n_lines, in_stride)
+    if in_cycles * 16 > in_stride:
+        padded = np.zeros((n_lines, in_cycles * 16), dtype=np.uint8)
+        padded[:, :in_stride] = src
+        src = padded
+    chunks = src[:, : n_chunks * in_byte].reshape(n_lines, n_chunks, in_byte)
+    picked = chunks[:, :, pos_idx * out_byte : (pos_idx + 1) * out_byte].reshape(n_lines, out_valid)
+    out = np.zeros((n_lines, out_stride), dtype=np.uint8)
+    out[:, :out_valid] = picked
+    return bytearray(out.tobytes()), out_stride, n_lines
+
+
+def _subip_transpose(data: bytearray, cfg: Any) -> bytearray:
+    """Bit-exact DMA TransposeSubIP over 16-byte cycles (modes 0..3)."""
+    mode = int(cfg.mode) & 0xFF
+    total_cycles = len(data) // 16
+    out = bytearray(len(data))
+    if mode == 0:
+        n_blk = total_cycles // 16
+        used = n_blk * 256
+        if used:
+            arr = np.frombuffer(data, dtype=np.uint8, count=used).reshape(n_blk, 16, 16)
+            out[:used] = np.ascontiguousarray(arr.transpose(0, 2, 1)).tobytes()
+        return out
+    if mode == 1:
+        n_blk = total_cycles // 4
+        used = n_blk * 64
+        if used:
+            arr = np.frombuffer(data, dtype=np.uint8, count=used).reshape(n_blk, 4, 16)
+            out[:used] = np.ascontiguousarray(arr.transpose(0, 2, 1)).tobytes()
+        return out
+    if mode == 2:
+        n_blk = total_cycles // 4
+        used = n_blk * 64
+        if used:
+            arr = np.frombuffer(data, dtype=np.uint8, count=used).reshape(n_blk, 16, 4)
+            out[:used] = np.ascontiguousarray(arr.transpose(0, 2, 1)).tobytes()
+        return out
+    if mode == 3:
+        n_blk = total_cycles // 4
+        used = n_blk * 64
+        if used:
+            arr = np.frombuffer(data, dtype="<u4", count=n_blk * 16).reshape(n_blk, 4, 4)
+            out[:used] = np.ascontiguousarray(arr.transpose(0, 2, 1)).tobytes()
+        return out
+    raise NotImplementedError(f"Unsupported transpose mode={mode}")
+
+
+def _resize_cycle_widths(ch: int, in_w: int, out_w: int, data_len: int, in_h: int, force_out_cyc: bool) -> Tuple[int, int]:
+    """Resolve input row pixel width and output row pixel width (tight vs 16-byte cycle padded)."""
+    if ch in (1, 2, 4, 8):
+        pix_per_cyc = 8 // ch
+        in_w_cyc = ((in_w * ch * 2 + 15) // 16) * pix_per_cyc
+        out_w_cyc = ((out_w * ch * 2 + 15) // 16) * pix_per_cyc
+        in_w_eff = in_w_cyc if (in_h > 0 and data_len >= in_h * in_w_cyc * ch * 2 and in_w_cyc > in_w) else in_w
+        out_w_eff = out_w_cyc if force_out_cyc else out_w
+        return in_w_eff, out_w_eff
+    return in_w, out_w
+
+
+def _subip_area_resize(data: bytearray, cfg: Any, force_out_cyc: bool = False) -> bytearray:
     """Bit-exact DMA box-filter area resize SubIP.
 
     Performs power-of-2 spatial box average pooling on 16-bit `(H, W, C)` tiles:
@@ -423,9 +603,6 @@ def _subip_area_resize(data: bytearray, cfg: Any) -> bytearray:
     with optional `^ 0x8000` offset-binary conversion when `resize_in_signed` / `resize_out_signed`.
     """
     ch = int(cfg.resize_ch)
-    bit = int(cfg.resize_bit)
-    if bit != 16:
-        raise NotImplementedError(f"Unsupported area_resize bit={bit}")
     in_w = int(cfg.resize_in_w)
     in_h = int(cfg.resize_in_h)
     out_w = int(cfg.resize_out_w)
@@ -440,23 +617,30 @@ def _subip_area_resize(data: bytearray, cfg: Any) -> bytearray:
     shift = sh_w + sh_h
     bias = (1 << shift) >> 1
 
-    arr = np.frombuffer(data, dtype="<u2", count=in_h * in_w * ch).reshape(in_h, in_w, ch).astype(np.int64)
+    in_w_eff, out_w_eff = _resize_cycle_widths(ch, in_w, out_w, len(data), in_h, force_out_cyc)
+    if force_out_cyc and ch in (1, 2, 4, 8):
+        pix_per_cyc = 8 // ch
+        in_cycles = (in_w * ch * 2 + 15) // 16
+        out_cycles = (in_cycles + kw - 1) // kw
+        out_w_eff = out_cycles * pix_per_cyc
+
+    arr = np.frombuffer(data, dtype="<u2", count=in_h * in_w_eff * ch).reshape(in_h, in_w_eff, ch).astype(np.int64)
     if bool(cfg.resize_in_signed):
         arr = arr ^ 0x8000
 
-    pad_w = kw * ((in_w + kw - 1) // kw)
+    pad_w = max(kw * ((in_w_eff + kw - 1) // kw), out_w_eff * kw)
     pad_h = kh * ((in_h + kh - 1) // kh)
-    if pad_h != in_h or pad_w != in_w:
+    if pad_h != in_h or pad_w != in_w_eff:
         padded = np.zeros((pad_h, pad_w, ch), dtype=np.int64)
-        padded[:in_h, :in_w, :] = arr
+        padded[:in_h, :in_w_eff, :] = arr
         arr = padded
 
     oh = pad_h // kh
     ow = pad_w // kw
     s = arr.reshape(oh, kh, ow, kw, ch).sum(axis=(1, 3), dtype=np.int64)
     out = (s + bias) >> shift
-    if out_h > 0 and out_w > 0:
-        out = out[:out_h, :out_w, :]
+    if out_h > 0 and out_w_eff > 0:
+        out = out[:out_h, :out_w_eff, :]
     if bool(cfg.resize_out_signed):
         out = out ^ 0x8000
     return bytearray(np.ascontiguousarray(out.astype("<u2")).tobytes())
@@ -465,9 +649,6 @@ def _subip_area_resize(data: bytearray, cfg: Any) -> bytearray:
 def _bilinear_resize_params(cfg: Any) -> Tuple[int, int, int, int, int, int, int, int, int, bool, bool]:
     """Decode Q32.32 fixed-point step/start coordinates for BilinearResizeSubIP."""
     ch = int(cfg.resize_ch)
-    bit = int(cfg.resize_bit)
-    if bit != 16:
-        raise NotImplementedError(f"Unsupported bilinear_resize bit={bit}")
     in_w = int(cfg.resize_in_w)
     in_h = int(cfg.resize_in_h)
     out_w = int(cfg.resize_out_w)
@@ -515,12 +696,13 @@ def _bilinear_resize_params(cfg: Any) -> Tuple[int, int, int, int, int, int, int
     )
 
 
-def _subip_bilinear_resize(data: bytearray, cfg: Any) -> bytearray:
+def _subip_bilinear_resize(data: bytearray, cfg: Any, force_out_cyc: bool = False) -> bytearray:
     """Bit-exact DMA Q32.32 bilinear resize SubIP on 16-bit NHWC tiles."""
     ch, in_h, in_w, out_h, out_w, start_h, step_h, start_w, step_w, in_signed, out_signed = (
         _bilinear_resize_params(cfg)
     )
-    arr = np.frombuffer(data, dtype="<u2", count=in_h * in_w * ch).reshape(in_h, in_w, ch).astype(np.uint64)
+    in_w_eff, out_w_eff = _resize_cycle_widths(ch, in_w, out_w, len(data), in_h, force_out_cyc)
+    arr = np.frombuffer(data, dtype="<u2", count=in_h * in_w_eff * ch).reshape(in_h, in_w_eff, ch)[:, :in_w, :].astype(np.uint64)
     if in_signed:
         arr = arr ^ np.uint64(0x8000)
 
@@ -534,7 +716,7 @@ def _subip_bilinear_resize(data: bytearray, cfg: Any) -> bytearray:
     # Separable vertical pass in exact uint64
     v = arr[y0] * wy0[:, None, None] + arr[y1] * wy1[:, None, None]
 
-    ox = np.arange(out_w, dtype=np.uint64)
+    ox = np.arange(out_w_eff, dtype=np.uint64)
     px = np.uint64(start_w) + ox * np.uint64(step_w)
     x0 = np.minimum(px >> np.uint64(32), np.uint64(in_w - 1)).astype(np.int64)
     x1 = np.minimum(x0 + 1, in_w - 1)
@@ -726,9 +908,9 @@ def _subip_fma(
             raw = _fma_apply_broadcast(raw, st.broad_info)
         arr = _fma_cvt2f32(raw, int(st.data_mode))
         if len(st.offset) > 0:
-            offs = np.asarray(st.offset, dtype=np.float32)
+            offs = np.asarray([int(v) & 0xFFFF for v in st.offset], dtype=np.float32)
             lane = np.arange(len(arr)) & 7
-            arr = arr - offs[lane % len(offs)]
+            arr = (arr - offs[lane % len(offs)]).astype(np.float32)
         channels[idx] = arr
 
     # 2. Compute Stats unit if configured (always reads Ch3 for stats.input == INPUT4)
@@ -837,40 +1019,93 @@ def _subip_fma(
     r_out, c_out = wiring[0]
     y = eval_right(r_out, c_out)
 
-    # 4. Output formatting & quantization
+    # 4. Output formatting & quantization (ResInfo.exp_offset and ResInfo.offset are ignored by hardware)
     ri = cfg.res_info
-    data_num = int(ri.data_num)
-    if data_num > 0:
-        if len(y) > data_num:
-            y = y[:data_num]
-        elif len(y) < data_num:
-            y = np.pad(y, (0, data_num - len(y)), mode="constant", constant_values=0.0)
-
     out_mode = int(ri.data_mode)
-    if out_mode == 5:  # FLOAT32
-        return bytearray(y.astype("<f4").tobytes())
+    bw_map = {1: 8, 2: 8, 3: 16, 4: 16, 5: 32}
+    if out_mode not in bw_map:
+        raise NotImplementedError(f"Unsupported FMA output data_mode={out_mode}")
+    bw = bw_map[out_mode]
+    out_bpe = bw // 8
+    n_in = int(y.size)
+    data_num = int(ri.data_num)
 
-    y64 = y.astype(np.float64)
-    if len(ri.exp_offset) > 0:
-        exps = np.asarray([int(e) - 128 for e in ri.exp_offset], dtype=np.int64)
-        lane = np.arange(len(y64)) & 7
-        y64 = y64 * np.power(2.0, exps[lane % len(exps)])
-    y_int = np.rint(y64)
-    if len(ri.offset) > 0:
-        offs = np.asarray(ri.offset, dtype=np.float64)
-        lane = np.arange(len(y_int)) & 7
-        y_int = y_int + offs[lane % len(offs)]
+    eff_dn = data_num if data_num > 0 else (256 // bw)
+    eff_dn = min(eff_dn, n_in) if n_in > 0 else eff_dn
+    in_stride_elems = (eff_dn + 7) & ~7
+    out_cycles_per_grp = ((bw * eff_dn - 1) >> 7) + 1 if eff_dn > 0 else 1
+    out_stride_bytes = 16 * out_cycles_per_grp
+    n_groups = ((n_in - 1) // in_stride_elems + 1) if (n_in > 0 and in_stride_elems > 0) else 1
 
-    with np.errstate(invalid="ignore"):
-        if out_mode == 1:  # UINT8
-            return bytearray(np.clip(y_int, 0.0, 255.0).astype(np.uint8).tobytes())
-        if out_mode == 2:  # INT8
-            return bytearray(np.clip(y_int, -128.0, 127.0).astype(np.int8).tobytes())
-        if out_mode == 3:  # UINT16
-            return bytearray(np.clip(y_int, 0.0, 65535.0).astype("<u2").tobytes())
-        if out_mode == 4:  # INT16
-            return bytearray(np.clip(y_int, -32768.0, 32767.0).astype("<i2").tobytes())
-    raise NotImplementedError(f"Unsupported FMA output data_mode={out_mode}")
+    total_bytes = max(n_groups * out_stride_bytes, data_num * out_bpe if data_num > 0 else 0)
+    out_buf = bytearray(total_bytes)
+    mv_out = memoryview(out_buf)
+
+    for g in range(n_groups):
+        yg = y[g * in_stride_elems : g * in_stride_elems + eff_dn]
+        if out_mode == 5:
+            chunk = yg.astype("<f4").tobytes()
+        else:
+            y64 = yg.astype(np.float64)
+            with np.errstate(invalid="ignore"):
+                y_rint = np.rint(y64)
+                y_q16 = np.where(
+                    np.isnan(y64) | np.isinf(y64),
+                    np.where(np.signbit(y64), -65536.0, 65535.0),
+                    np.clip(y_rint, -65536.0, 65535.0),
+                )
+            if out_mode == 1:
+                chunk = np.clip(y_q16, 0.0, 255.0).astype(np.uint8).tobytes()
+            elif out_mode == 2:
+                chunk = np.clip(y_q16, -128.0, 127.0).astype(np.int8).tobytes()
+            elif out_mode == 3:
+                chunk = np.clip(y_q16, 0.0, 65535.0).astype("<u2").tobytes()
+            else:
+                chunk = np.clip(y_q16, -32768.0, 32767.0).astype("<i2").tobytes()
+        dst_off = g * out_stride_bytes
+        mv_out[dst_off : dst_off + len(chunk)] = chunk
+    return out_buf
+
+
+def _ftz32(x: np.ndarray) -> np.ndarray:
+    """Flush float32 subnormals to signed zero (matches AX620A FP32 add unit)."""
+    arr = np.asarray(x, dtype=np.float32)
+    u = arr.view(np.uint32)
+    exp = (u >> np.uint32(23)) & np.uint32(0xFF)
+    frac = u & np.uint32(0x7FFFFF)
+    sub = (exp == 0) & (frac != 0)
+    if np.any(sub):
+        u = np.where(sub, u & np.uint32(0x80000000), u)
+    return u.view(np.float32)
+
+
+def _conv_yuv420_nv12_to_bgr(yuv_bytes: bytes | bytearray, h_img: int, w_img: int, yuv_bit: int) -> np.ndarray:
+    """Hardware ConvCmd.yuv2bgr NV12 -> (1, ic, H, W) Q14 BGR pre-process."""
+    assert yuv_bit in (8, 16)
+    dtype = np.uint8 if yuv_bit == 8 else "<u2"
+    y_elems = h_img * w_img
+    uv_elems = (h_img // 2) * w_img
+    arr = np.frombuffer(yuv_bytes, dtype=dtype, count=y_elems + uv_elems)
+    y_plane = arr[:y_elems].reshape(h_img, w_img).astype(np.int64)
+    uv_plane = arr[y_elems:].reshape(h_img // 2, w_img).astype(np.int64)
+
+    u_up = np.repeat(np.repeat(uv_plane[:, 0::2], 2, axis=0), 2, axis=1)
+    v_up = np.repeat(np.repeat(uv_plane[:, 1::2], 2, axis=0), 2, axis=1)
+    yo = y_plane
+    uo = u_up - 128
+    vo = v_up - 128
+
+    qmax = (1 << yuv_bit) - 1
+    b_ch = np.clip((16384 * yo + 29035 * uo + 16 * vo + 8192) >> 14, 0, qmax)
+    g_ch = np.clip((16384 * yo - 5632 * uo - 11701 * vo + 8192) >> 14, 0, qmax)
+    r_ch = np.clip((16384 * yo - 16 * uo + 22965 * vo + 8192) >> 14, 0, qmax)
+
+    ic = 16 if yuv_bit == 8 else 8
+    out = np.zeros((1, ic, h_img, w_img), dtype=np.int64)
+    out[0, 0] = b_ch
+    out[0, 1] = g_ch
+    out[0, 2] = r_ch
+    return out
 
 
 def _apply_conv_drc(y_u16: np.ndarray, drc: Any) -> np.ndarray:
@@ -1026,38 +1261,74 @@ class AX620ANativeSession:
         uv_data: bytearray,
         dma_stream: Any,
         cmd_kind: str,
+        from_detail: Any = None,
+        to_detail: Any = None,
     ) -> bytearray:
         cur = data
+        in_stride = int(from_detail.subsize) if (from_detail is not None and int(from_detail.subsize) > 0) else len(data)
+        n_lines = (len(data) // in_stride) if (in_stride > 0 and len(data) % in_stride == 0) else 1
+        to_sub = int(to_detail.subsize) if (to_detail is not None and int(to_detail.subsize) > 0) else 0
+        to_tot = to_sub * (int(np.prod(list(to_detail.times))) if (to_detail is not None and to_detail.times) else 1)
+
+        # Expand ResizeSubIP into hardware bilinear/area steps up front.
+        expanded: List[Tuple[str, Any]] = []
         for sip in dma_stream.sub_ips:
-            fields = sip.ListFields()
-            for fdesc, fval in fields:
-                name = fdesc.name
-                if name == "yuv_format":
-                    cur = _subip_yuv_format(cur, uv_data, fval)
-                elif name == "ccm":
-                    cur = _subip_ccm(cur, fval)
-                elif name == "padding":
-                    cur = _subip_padding(cur, fval)
-                elif name == "byte_crop":
-                    cur = _subip_byte_crop(cur, fval)
-                elif name == "pack":
-                    cur = _subip_pack(cur, fval)
-                elif name == "bgr_pack":
-                    cur = _subip_bgr_pack(cur, fval)
-                elif name == "unpack":
-                    cur = _subip_unpack(cur, fval)
-                elif name == "bgr_unpack":
-                    cur = _subip_bgr_unpack(cur, fval)
-                elif name == "area_resize":
-                    cur = _subip_area_resize(cur, fval)
-                elif name == "bilinear_resize":
-                    cur = _subip_bilinear_resize(cur, fval)
-                elif name == "affine":
-                    cur = _subip_affine(cur, fval)
-                elif name == "fma":
-                    cur = _subip_fma(self.ocm, self.ddr, cur, fval)
+            for fdesc, fval in sip.ListFields():
+                if fdesc.name == "resize":
+                    expanded.extend(_lower_resize_subip(fval))
                 else:
-                    raise NotImplementedError(f"DMA SubIP '{name}' in {cmd_kind} not yet implemented")
+                    expanded.append((fdesc.name, fval))
+
+        for si, (name, fval) in enumerate(expanded):
+            next_name = expanded[si + 1][0] if (si + 1 < len(expanded)) else None
+            if name == "yuv_format":
+                cur = _subip_yuv_format(cur, uv_data, fval)
+            elif name == "ccm":
+                cur = _subip_ccm(cur, fval)
+            elif name == "padding":
+                cur = _subip_padding(cur, fval)
+            elif name == "byte_crop":
+                cur = _subip_byte_crop(cur, fval)
+            elif name == "pack":
+                cur = _subip_pack(cur, fval)
+            elif name == "bgr_pack":
+                cur = _subip_bgr_pack(cur, fval)
+            elif name == "unpack":
+                cur = _subip_unpack(cur, fval)
+            elif name == "bgr_unpack":
+                cur = _subip_bgr_unpack(cur, fval)
+            elif name == "extract":
+                cur, in_stride, n_lines = _subip_extract(cur, fval, in_stride, n_lines)
+            elif name == "transpose":
+                cur = _subip_transpose(cur, fval)
+            elif name == "area_resize":
+                ch = int(fval.resize_ch)
+                out_h = int(fval.resize_out_h)
+                out_w = int(fval.resize_out_w)
+                tight_bytes = out_h * out_w * ch * 2
+                force_cyc = (
+                    ch in (1, 2, 4, 8)
+                    and next_name in (None, "area_resize", "bilinear_resize")
+                    and (next_name is not None or to_tot > tight_bytes)
+                )
+                cur = _subip_area_resize(cur, fval, force_out_cyc=force_cyc)
+            elif name == "bilinear_resize":
+                ch = int(fval.resize_ch)
+                out_h = int(fval.resize_out_h)
+                out_w = int(fval.resize_out_w)
+                tight_bytes = out_h * out_w * ch * 2
+                force_cyc = (
+                    ch in (1, 2, 4, 8)
+                    and next_name in (None, "area_resize", "bilinear_resize")
+                    and (next_name is not None or to_tot > tight_bytes)
+                )
+                cur = _subip_bilinear_resize(cur, fval, force_out_cyc=force_cyc)
+            elif name == "affine":
+                cur = _subip_affine(cur, fval)
+            elif name == "fma":
+                cur = _subip_fma(self.ocm, self.ddr, cur, fval)
+            else:
+                raise NotImplementedError(f"DMA SubIP '{name}' in {cmd_kind} not yet implemented")
         return cur
 
     def _invalidate_ocm_param(self, to_ocm: Any) -> None:
@@ -1098,7 +1369,11 @@ class AX620ANativeSession:
         data = _dma_read_detail(self.ddr, ld.from_ddr) if ld.HasField("from_ddr") else bytearray()
         uv_data = _dma_read_detail(self.ddr, ld.uv_from_ddr) if ld.HasField("uv_from_ddr") else bytearray()
         if has_sips:
-            data = self._exec_dma_subips(data, uv_data, ld.dma_stream, "ld")
+            data = self._exec_dma_subips(
+                data, uv_data, ld.dma_stream, "ld",
+                from_detail=ld.from_ddr if ld.HasField("from_ddr") else None,
+                to_detail=ld.to_ocm if ld.HasField("to_ocm") else None,
+            )
         _dma_write_detail(self.ocm, ld.to_ocm, data)
 
     def _exec_mv(self, mv: Any) -> None:
@@ -1107,7 +1382,11 @@ class AX620ANativeSession:
         data = _dma_read_detail(self.ocm, mv.from_ocm) if mv.HasField("from_ocm") else bytearray()
         uv_data = _dma_read_detail(self.ocm, mv.uv_from_ocm) if mv.HasField("uv_from_ocm") else bytearray()
         if has_sips:
-            data = self._exec_dma_subips(data, uv_data, mv.dma_stream, "mv")
+            data = self._exec_dma_subips(
+                data, uv_data, mv.dma_stream, "mv",
+                from_detail=mv.from_ocm if mv.HasField("from_ocm") else None,
+                to_detail=mv.to_ocm if mv.HasField("to_ocm") else None,
+            )
         _dma_write_detail(self.ocm, mv.to_ocm, data)
 
     def _exec_st(self, st: Any) -> None:
@@ -1115,7 +1394,11 @@ class AX620ANativeSession:
         data = _dma_read_detail(self.ocm, st.from_ocm) if st.HasField("from_ocm") else bytearray()
         uv_data = _dma_read_detail(self.ocm, st.uv_from_ocm) if st.HasField("uv_from_ocm") else bytearray()
         if has_sips:
-            data = self._exec_dma_subips(data, uv_data, st.dma_stream, "st")
+            data = self._exec_dma_subips(
+                data, uv_data, st.dma_stream, "st",
+                from_detail=st.from_ocm if st.HasField("from_ocm") else None,
+                to_detail=st.to_ddr if st.HasField("to_ddr") else None,
+            )
         _dma_write_detail(self.ddr, st.to_ddr, data)
 
     def _exec_fetch(self, fetch: Any) -> None:
@@ -1137,78 +1420,99 @@ class AX620ANativeSession:
             snap,
         )
 
+    def _read_conv_add_bytes(self, ain: Any) -> bytes:
+        raw = _dma_read_detail(self.ocm, ain.from_ocm)
+        lc = int(ain.line_count)
+        w_in = int(ain.width)
+        c_in = int(ain.c)
+        bit = int(ain.bit)
+        row_bytes = (w_in * c_in * bit) // 8
+        if len(raw) == lc * row_bytes:
+            return bytes(raw)
+        return np.frombuffer(raw, dtype=np.uint8).reshape(lc, -1)[:, :row_bytes].tobytes()
+
     def _exec_conv(self, conv: Any) -> None:
         assert self._fetched is not None, "CONV executed without preceding FETCH"
-        if conv.HasField("add_input"):
-            raise NotImplementedError("ConvCmd.add_input (fused conv-add) is not yet supported")
-        if bool(conv.yuv2bgr):
-            raise NotImplementedError("ConvCmd.yuv2bgr is not yet supported")
-        if int(conv.fp32_add_mode) != 0:
-            raise NotImplementedError(f"Unsupported ConvCmd.fp32_add_mode={conv.fp32_add_mode}")
         ddr_key, f_ocm_addr, f_subsize, ic, oc, w_bit, if_bit, snap = self._fetched
 
-        # 1. Read and concatenate input feature map(s) from OCM -> (N, C_in, H_in, W_in)
         bh = max(1, int(conv.batch_h_cnt))
-        bw = max(1, int(conv.batch_w_cnt))
-        in_tensors: List[np.ndarray] = []
-        for inp in conv.inputs:
-            if bool(inp.unpool) or bool(inp.resize):
-                raise NotImplementedError(
-                    f"ConvInput unpool={inp.unpool}/resize={inp.resize} is not yet supported"
-                )
-            raw = _dma_read_detail(self.ocm, inp.from_ocm)
-            lc = int(inp.line_count)
-            w_in = int(inp.width)
-            c_in = int(inp.c)
-            bit = int(inp.bit)
-            if bit == 8:
-                row_elems = w_in * c_in
-                if len(raw) == lc * row_elems:
-                    arr = np.frombuffer(raw, dtype=np.uint8, count=lc * row_elems).reshape(lc, w_in, c_in)
-                else:
-                    sub = int(inp.from_ocm.subsize)
-                    arr = np.frombuffer(raw, dtype=np.uint8).reshape(lc, -1)[:, :row_elems].reshape(lc, w_in, c_in)
-            elif bit == 16:
-                row_bytes = w_in * c_in * 2
-                if len(raw) == lc * row_bytes:
-                    arr = np.frombuffer(raw, dtype="<u2", count=lc * w_in * c_in).reshape(lc, w_in, c_in)
-                else:
-                    arr = (
-                        np.frombuffer(raw, dtype=np.uint8)
-                        .reshape(lc, -1)[:, :row_bytes]
-                        .copy()
-                        .view("<u2")
-                        .reshape(lc, w_in, c_in)
-                    )
-            else:
-                raise NotImplementedError(f"Unsupported conv input bit={bit}")
-            in_tensors.append(arr)
-
-        x_hwc = in_tensors[0] if len(in_tensors) == 1 else np.concatenate(in_tensors, axis=2)
-        # Split into batch along H if batch_h_cnt > 1 (standard AX620A multi-batch NHWC)
-        if bh > 1:
-            assert bw == 1, f"Unsupported batch_h={bh}, batch_w={bw}"
-            h_each = x_hwc.shape[0] // bh
-            x_nhwc = x_hwc.reshape(bh, h_each, x_hwc.shape[1], x_hwc.shape[2])
-        else:
-            x_nhwc = x_hwc[None, :, :, :]
-
         sh = max(1, int(conv.l_stride))
         sw = max(1, int(conv.p_stride))
         out_ch = int(conv.output_ch)
         out_lc = int(conv.output_lc)
         out_w = int(conv.output_width)
         is_1x1_opt = bool(conv.conv_1x1_opt)
-        is_fc_3x3 = (sh == 3 and sw == 3 and out_w == 1 and x_hwc.shape[0] == 1 and not is_1x1_opt)
+        is_yuv2bgr = bool(conv.yuv2bgr)
 
-        if is_fc_3x3:
-            # Conv input fetch with bitwidth-dependent padding value unpacking:
-            # 1x1/FC with c_tot = 9 * ic packed into (N, 1, out_lc, 9*ic) -> reshape in NHWC to
-            # (N, 3 * out_lc, 3, ic), then run 3x3 conv with stride (3, 3).
-            x_nhwc = x_nhwc.reshape(bh, 3 * (out_lc // bh), 3, ic)
+        # 1. Read and concatenate input feature map(s) from OCM -> (N, C_in, H_in, W_in)
+        if is_yuv2bgr:
+            inp = conv.inputs[0]
+            raw = _dma_read_detail(self.ocm, inp.from_ocm)
+            lc = int(inp.line_count)
+            w_in = int(inp.width)
+            bit = int(inp.bit)
+            row_bytes = (w_in * bit) // 8
+            if len(raw) != lc * row_bytes:
+                raw = bytearray(np.frombuffer(raw, dtype=np.uint8).reshape(lc, -1)[:, :row_bytes].tobytes())
+            h_img = (lc * 2) // 3
+            x_nchw = _conv_yuv420_nv12_to_bgr(raw, h_img, w_in, bit)
+            if bh > 1:
+                x_nhwc = np.transpose(x_nchw, (0, 2, 3, 1)).reshape(bh, h_img // bh, w_in, x_nchw.shape[1])
+                x_nchw = np.transpose(x_nhwc, (0, 3, 1, 2))
+            is_fc_3x3 = False
+        else:
+            # Hardware routes non-unpool inputs to RDMA 0..3 before unpool inputs (RDMA 4..7).
+            ordered_inputs = [inp for inp in conv.inputs if not bool(inp.unpool)] + [
+                inp for inp in conv.inputs if bool(inp.unpool)
+            ]
+            in_tensors: List[np.ndarray] = []
+            for inp in ordered_inputs:
+                raw = _dma_read_detail(self.ocm, inp.from_ocm)
+                lc = int(inp.line_count)
+                w_in = int(inp.width)
+                c_in = int(inp.c)
+                bit = int(inp.bit)
+                if bit == 8:
+                    row_elems = w_in * c_in
+                    if len(raw) == lc * row_elems:
+                        arr = np.frombuffer(raw, dtype=np.uint8, count=lc * row_elems).reshape(lc, w_in, c_in)
+                    else:
+                        arr = np.frombuffer(raw, dtype=np.uint8).reshape(lc, -1)[:, :row_elems].reshape(lc, w_in, c_in)
+                elif bit == 16:
+                    row_bytes = w_in * c_in * 2
+                    if len(raw) == lc * row_bytes:
+                        arr = np.frombuffer(raw, dtype="<u2", count=lc * w_in * c_in).reshape(lc, w_in, c_in)
+                    else:
+                        arr = (
+                            np.frombuffer(raw, dtype=np.uint8)
+                            .reshape(lc, -1)[:, :row_bytes]
+                            .copy()
+                            .view("<u2")
+                            .reshape(lc, w_in, c_in)
+                        )
+                else:
+                    raise NotImplementedError(f"Unsupported conv input bit={bit}")
+                if bool(inp.unpool):
+                    h_u, w_u, c_u = arr.shape
+                    xu = np.zeros((h_u * 2, w_u * 2, c_u), dtype=arr.dtype)
+                    xu[0::2, 0::2, :] = arr
+                    arr = xu
+                in_tensors.append(arr)
 
-        # Convert NHWC -> NCHW int64
-        x_nchw = np.transpose(x_nhwc, (0, 3, 1, 2)).astype(np.int64)
+            x_hwc = in_tensors[0] if len(in_tensors) == 1 else np.concatenate(in_tensors, axis=2)
+            # Split into batch along H if batch_h_cnt > 1 (batch_w_cnt is a no-op on AX620A)
+            if bh > 1:
+                h_each = x_hwc.shape[0] // bh
+                x_nhwc = x_hwc.reshape(bh, h_each, x_hwc.shape[1], x_hwc.shape[2])
+            else:
+                x_nhwc = x_hwc[None, :, :, :]
+
+            is_fc_3x3 = (sh == 3 and sw == 3 and out_w == 1 and x_hwc.shape[0] == 1 and not is_1x1_opt)
+            if is_fc_3x3:
+                x_nhwc = x_nhwc.reshape(bh, 3 * (out_lc // bh), 3, ic)
+
+            x_nchw = np.transpose(x_nhwc, (0, 3, 1, 2)).astype(np.int64)
+
         expected_c = 2 * ic if is_1x1_opt else ic
         if x_nchw.shape[1] != expected_c:
             if x_nchw.shape[1] > expected_c:
@@ -1249,7 +1553,6 @@ class AX620ANativeSession:
 
         # Run 2D convolution
         if is_1x1_opt:
-            # 1x1_opt recombined 2x4x2-bit slices into exact 8-bit 1x1 conv (oc, 2*ic, 1, 1)
             acc_t = F.conv2d(x_t, w_t, bias=None, stride=(1, 1), padding=0)
         else:
             pt = 1 if conv.padding_top else 0
@@ -1262,12 +1565,38 @@ class AX620ANativeSession:
                 x_t = F.pad(x_t, (pl, pr, pt, pb), mode="constant", value=pv_sym)
             acc_t = F.conv2d(x_t, w_t, bias=None, stride=(sh, sw), padding=0)
 
-        # Post-process: y_fp = float32(trunc(acc / 2)) * scale + bias
-        # Note: in fp64, acc_t holds exact integers; torch.trunc(acc_t / 2.0) matches C++ (long)/2
-        acc_half = torch.trunc(acc_t * 0.5).to(torch.float32)
-        k_t = torch.from_numpy(scale_np).to(torch.float32).view(1, oc, 1, 1)
-        b_t = torch.from_numpy(bias_np).to(torch.float32).view(1, oc, 1, 1)
-        y_fp = acc_half * k_t + b_t
+        # Post-process: y_fp = float32(trunc(acc / 2)) * scale + (add_input or bias)
+        acc_half_i64 = torch.trunc(acc_t * 0.5).to(torch.int64).cpu().numpy()
+        fp32_add_mode = int(conv.fp32_add_mode)
+        if fp32_add_mode != 0:
+            assert conv.HasField("add_input"), "fp32_add_mode requires ConvCmd.add_input"
+            add_bytes = self._read_conv_add_bytes(conv.add_input)
+            n_b, _, h_conv, w_conv = acc_half_i64.shape
+            n_add = n_b * h_conv * w_conv * out_ch
+            if fp32_add_mode == 1:
+                add_f32 = _ftz32(np.frombuffer(add_bytes, dtype="<f4", count=n_add).reshape(n_b, h_conv, w_conv, out_ch))
+            elif fp32_add_mode == 2:
+                add_f32 = np.frombuffer(add_bytes, dtype=np.uint8, count=n_add).reshape(n_b, h_conv, w_conv, out_ch).astype(np.float32)
+            elif fp32_add_mode == 3:
+                packed = np.frombuffer(add_bytes, dtype=np.uint8, count=n_add // 2)
+                nibs = np.empty(n_add, dtype=np.uint8)
+                nibs[0::2] = packed & 0x0F
+                nibs[1::2] = (packed >> 4) & 0x0F
+                add_f32 = nibs.reshape(n_b, h_conv, w_conv, out_ch).astype(np.float32)
+            elif fp32_add_mode == 4:
+                add_f32 = np.frombuffer(add_bytes, dtype="<i2", count=n_add).reshape(n_b, h_conv, w_conv, out_ch).astype(np.float32)
+            else:
+                raise NotImplementedError(f"Unsupported ConvCmd.fp32_add_mode={fp32_add_mode}")
+            add_nchw = np.transpose(add_f32, (0, 3, 1, 2))
+            acc_f32 = _ftz32(acc_half_i64[:, :out_ch].astype(np.float32))
+            s_f32 = _ftz32(scale_np[:out_ch].astype(np.float32)).reshape(1, out_ch, 1, 1)
+            y_fp_np = _ftz32(_ftz32(acc_f32 * s_f32) + add_nchw)
+            y_fp = torch.from_numpy(y_fp_np)
+        else:
+            acc_half = torch.from_numpy(acc_half_i64.astype(np.float32))
+            k_t = torch.from_numpy(scale_np).to(torch.float32).view(1, oc, 1, 1)
+            b_t = torch.from_numpy(bias_np).to(torch.float32).view(1, oc, 1, 1)
+            y_fp = acc_half * k_t + b_t
 
         pm = int(conv.post_process_mode)
         lp = max(1, int(conv.l_pooling))
@@ -1276,12 +1605,10 @@ class AX620ANativeSession:
         if pm == 26:
             if conv.HasField("drc"):
                 raise NotImplementedError("ConvDrc with post_process_mode=26 is not supported")
-            # FP32 output
             out_nchw = y_fp[:, :out_ch, :, :].cpu().numpy().astype("<f4")
             out_nhwc = np.ascontiguousarray(np.transpose(out_nchw, (0, 2, 3, 1)))
             out_bytes = out_nhwc.reshape(out_lc, out_w, out_ch).tobytes()
         elif pm == 23:
-            # 16-bit integer output (round-to-nearest-even, clamp, optional fused ConvDrc LUT)
             y_int = torch.round(y_fp)
             if conv.oftr_bit16_signed:
                 y_u16 = torch.clamp(y_int, -32768.0, 32767.0).to(torch.int16).cpu().numpy().view(np.uint16)
@@ -1301,10 +1628,47 @@ class AX620ANativeSession:
                 out_nchw = y_u16.astype("<u2")
             out_nhwc = np.ascontiguousarray(np.transpose(out_nchw, (0, 2, 3, 1)))
             out_bytes = out_nhwc.reshape(out_lc, out_w, out_ch).tobytes()
+        elif pm in (24, 25):
+            assert conv.HasField("add_input"), f"post_process_mode={pm} requires ConvCmd.add_input"
+            if pm == 24:
+                y_i64 = np.clip(acc_half_i64[:, :out_ch], -32768, 32767)
+            else:
+                y_int = np.rint(y_fp[:, :out_ch].cpu().numpy()).astype(np.int64)
+                if conv.oftr_bit16_signed:
+                    y_i64 = np.clip(y_int, -32768, 32767)
+                else:
+                    y_i64 = np.clip(y_int, 0, 65535)
+            if conv.HasField("drc"):
+                y_drc = _apply_conv_drc(y_i64 & 0xFFFF, conv.drc)
+                if bool(conv.drc.output_sign):
+                    y_i64 = y_drc.astype(np.uint16).view(np.int16).astype(np.int64)
+                else:
+                    y_i64 = y_drc.astype(np.uint16).astype(np.int64)
+            plus_mode = int(conv.plus_mode)
+            add_signed = bool(conv.conv_add_iftr_signed)
+            add_bytes = self._read_conv_add_bytes(conv.add_input)
+            n_b, _, h_conv, w_conv = y_i64.shape
+            add_ch = out_ch if plus_mode in (0, 2) else (out_ch // 2)
+            add_dt = ("<i2" if add_signed else "<u2") if plus_mode in (0, 1) else np.uint8
+            add_arr = np.frombuffer(add_bytes, dtype=add_dt, count=n_b * h_conv * w_conv * add_ch).reshape(
+                n_b, h_conv, w_conv, add_ch
+            )
+            add_i64 = np.transpose(add_arr, (0, 3, 1, 2)).astype(np.int64)
+            if plus_mode in (0, 2):
+                y_i64 = np.clip(y_i64 + add_i64, 0, 65535)
+            elif plus_mode in (1, 3):
+                for g in range(add_ch // 4):
+                    c0, c1 = 8 * g, 8 * g + 4
+                    a0, a1 = 4 * g, 4 * g + 4
+                    y_i64[:, c0:c1, :, :] = np.clip(y_i64[:, c0:c1, :, :] + add_i64[:, a0:a1, :, :], 0, 65535)
+            else:
+                raise NotImplementedError(f"Unsupported ConvCmd.plus_mode={plus_mode}")
+            out_nchw = (y_i64 & 0xFFFF).astype("<u2")
+            out_nhwc = np.ascontiguousarray(np.transpose(out_nchw, (0, 2, 3, 1)))
+            out_bytes = out_nhwc.reshape(out_lc, out_w, out_ch).tobytes()
         elif pm == 20:
             if conv.HasField("drc"):
                 raise NotImplementedError("ConvDrc with post_process_mode=20 is not supported")
-            # Quantized 8-bit output: round -> clamp [0, 2^output_bit - 1] -> maxpool(lp, pp)
             out_bit = int(conv.output_bit)
             qmax = float((1 << out_bit) - 1)
             y_q = torch.clamp(torch.round(y_fp), 0.0, qmax)

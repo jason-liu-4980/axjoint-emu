@@ -318,6 +318,9 @@ inline bool ValidateAxirPlan(const axir::FileHeader& header, const axir::OpDesc*
                 if (!asm_index_in_range(op.i[0]) || !asm_index_in_range(op.i[1])) {
                     return Fail(error, "yuv/ccm asm index out of range");
                 }
+                if (op.i[21] < 0 || op.i[21] > 30 || op.i[22] < 0) {
+                    return Fail(error, "yuv/ccm shift or clamp max invalid");
+                }
                 break;
             }
             case axir::kOpFma: {

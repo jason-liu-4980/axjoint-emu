@@ -50,7 +50,7 @@ struct MppConvParams {
 
 struct GenericConvParams {
     int32_t N, H, W, C, OH, OW, OC_g, out_ch, C_g, c_off, oc_base;
-    int32_t kh, kw, sh, sw, pt, pl, pm;
+    int32_t kh, kw, sh, sw, pt, pl, pm, ftr_offset0;
     uint32_t pv_raw;
     float qmax;
 };
@@ -67,12 +67,12 @@ struct PoolParams {
 };
 
 struct YuvParams {
-    int32_t H, W, fmt;
+    int32_t H, W, fmt, shift, qmax, is_u16;
     int32_t M[12];
     int32_t O[4];
 };
 
-struct FmaOffParams { int32_t n, off_len; };
+struct FmaOffParams { int32_t n, off_len, decode_mode, ftz; };
 
 struct FmaStatsParams {
     int32_t gl, times, do_abs, method, pix_rep;
@@ -82,7 +82,7 @@ struct FmaStatsParams {
 struct FmaBinopParams {
     int32_t n, op_code;
     int32_t a_const, b_const;
-    int32_t cal, cbl;
+    int32_t cal, cbl, ftz;
 };
 
 struct FmaIdrcParams { int32_t n, exp_off, in_sign; };
@@ -862,7 +862,10 @@ static void encode_op_conv(const MetalModelImpl& m, const MetalExecCtx& ctx,
     const int kh      = op.i[10], kw = op.i[11], sh = op.i[12], sw = op.i[13];
     const int pt      = op.i[14], pb = op.i[15], pl = op.i[16], pr = op.i[17];
     const int group   = op.i[18], pv_raw = op.i[19], if_bit = op.i[20];
-    const int pm      = op.i[21], out_bit = op.i[22];
+    const int pm_raw  = op.i[21], out_bit = op.i[22];
+    const bool oftr_signed = ((uint64_t)op.l[0] & 1u) != 0u;
+    const int ftr_offset0 = (((uint64_t)op.l[0] & 2u) != 0u) ? 1 : 0;
+    const int pm      = (pm_raw == 23 && oftr_signed) ? 230 : pm_raw;
     const int lp      = op.i[23], pp = op.i[24];
     const int wlayout = op.i[25];
 
@@ -872,7 +875,7 @@ static void encode_op_conv(const MetalModelImpl& m, const MetalExecCtx& ctx,
     const size_t off_off = (size_t)m.blobs[op.i[29]].offset;
 
     const float qmax = static_cast<float>((1 << out_bit) - 1);
-    const bool has_pool = (pm == 20 && (lp > 1 || pp > 1));
+    const bool has_pool = (pm_raw == 20 && (lp > 1 || pp > 1));
     BufRef conv_out = has_pool ? BufRef{ctx.scratch_buf, m.scr_pre_pool} : final_out;
     auto& G = mtl_global();
 
@@ -903,7 +906,7 @@ static void encode_op_conv(const MetalModelImpl& m, const MetalExecCtx& ctx,
     const size_t hwio_base = m.op_hwio_off[op_idx];
 
     int tw = 16, th = 4;
-    int sidx = mpp_shape_idx(kh, kw, sh, sw, tw, th);
+    int sidx = ftr_offset0 ? -1 : mpp_shape_idx(kh, kw, sh, sw, tw, th);
 
     if (sidx >= 0) {
         const int H_pad = H + pt + pb;
@@ -999,7 +1002,7 @@ static void encode_op_conv(const MetalModelImpl& m, const MetalExecCtx& ctx,
             const size_t bi_g_off  = bi_off + (size_t)g * oc_g_pad16 * 4;
             const size_t off_g_off = off_off + (size_t)g * oc_g_pad16 * (if_bit == 8 ? 4 : 8);
             GenericConvParams gp{N, H, W, C, pre_oh, pre_ow, oc_g, out_ch, c_g, g * c_g, g * oc_g,
-                                 kh, kw, sh, sw, pt, pl, pm, (uint32_t)pv_raw, qmax};
+                                 kh, kw, sh, sw, pt, pl, pm, ftr_offset0, (uint32_t)pv_raw, qmax};
             [enc setBuffer:x_ref.buf    offset:x_ref.off    atIndex:0];
             [enc setBuffer:m.hwio_buf   offset:w_g_off      atIndex:1];
             [enc setBuffer:conv_out.buf offset:conv_out.off atIndex:2];
@@ -1023,8 +1026,12 @@ static void encode_op_yuv_ccm(const MetalModelImpl& m, const MetalExecCtx& ctx,
     BufRef uv_ref = encode_asm_root(m, ctx, enc, op.i[1], 1);
     YuvParams p{};
     p.H = op.i[2]; p.W = op.i[3]; p.fmt = op.i[4];
+    p.shift = (op.i[21] > 0) ? op.i[21] : 12;
+    p.qmax = (op.i[22] > 0) ? op.i[22] : 255;
+    p.is_u16 = (op.out_dtype == kDtypeU16) ? 1 : 0;
+    const int32_t half_round = 1 << (p.shift - 1);
     for (int k = 0; k < 12; ++k) p.M[k] = op.i[5 + k];
-    for (int r = 0; r < 4; ++r)  p.O[r] = op.i[17 + r] + 2048;
+    for (int r = 0; r < 4; ++r)  p.O[r] = op.i[17 + r] + half_round;
     [enc setBuffer:y_ref.buf  offset:y_ref.off  atIndex:0];
     [enc setBuffer:uv_ref.buf offset:uv_ref.off atIndex:1];
     [enc setBuffer:dst.buf    offset:dst.off    atIndex:2];
@@ -1037,6 +1044,8 @@ static void encode_op_fma(const MetalModelImpl& m, const MetalExecCtx& ctx,
     auto& G = mtl_global();
     BufRef ch_refs[4] = {};
     int ch_lens[4] = {};
+    const uint64_t fma_flags = (uint64_t)op.l[0];
+    const int ftz = (((fma_flags >> 8u) & 1u) != 0u) ? 1 : 0;
 
     for (int ci = 0; ci < 4; ++ci) {
         int asm_idx = op.i[ci];
@@ -1045,11 +1054,12 @@ static void encode_op_fma(const MetalModelImpl& m, const MetalExecCtx& ctx,
         int n = op.i[4 + ci];
         int off_idx = op.i[8 + ci];
         int off_len = op.i[12 + ci];
-        if (off_len > 0) {
+        int decode_mode = (int)((fma_flags >> (2u * ci)) & 3u);
+        if (off_len > 0 || decode_mode != 0 || ftz != 0) {
             BufRef dst = {ctx.scratch_buf, m.scr_fma_off[ci]};
-            FmaOffParams p{n, off_len};
+            FmaOffParams p{n, off_len, decode_mode, ftz};
             [enc setBuffer:r.buf         offset:r.off atIndex:0];
-            [enc setBuffer:m.f32_aux_buf offset:(size_t)off_idx * 4 atIndex:1];
+            [enc setBuffer:m.f32_aux_buf offset:(off_len > 0 ? (size_t)off_idx * 4 : 0) atIndex:1];
             [enc setBuffer:dst.buf       offset:dst.off atIndex:2];
             [enc setBytes:&p length:sizeof(p) atIndex:3];
             dispatch_1d(enc, G.p_fma_off, (uint64_t)n);
@@ -1118,7 +1128,7 @@ static void encode_op_fma(const MetalModelImpl& m, const MetalExecCtx& ctx,
                 ra = r1; rb = r2; n = std::min(l1, l2);
             }
             BufRef dst = {ctx.scratch_buf, m.scr_fma_off[scr_next++]};
-            FmaBinopParams p{n, right, a_const ? 1 : 0, b_const ? 1 : 0, wa.c_len, wb.c_len};
+            FmaBinopParams p{n, right, a_const ? 1 : 0, b_const ? 1 : 0, wa.c_len, wb.c_len, ftz};
             [enc setBuffer:ra.buf  offset:ra.off  atIndex:0];
             [enc setBuffer:rb.buf  offset:rb.off  atIndex:1];
             [enc setBuffer:dst.buf offset:dst.off atIndex:2];

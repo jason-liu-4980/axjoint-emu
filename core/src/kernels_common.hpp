@@ -23,6 +23,8 @@ namespace axjoint::detail {
 inline constexpr int kQuantModeU8 = 20;
 inline constexpr int kQuantModeU16 = 23;
 inline constexpr int kQuantModeF32 = 26;
+// Internal runtime code for `OpDesc::i[21] == 23` with signed 16-bit flag (`OpDesc::l[0] & 1`).
+inline constexpr int kQuantModeI16 = 230;
 
 bool SimdCopyConvertU8ToF32(float* dst, const std::uint8_t* src,
                             std::size_t count);
@@ -155,6 +157,18 @@ inline void StoreQuantized(std::uint8_t* dst, int quant_mode, float value,
             rounded = 65535.0f;
         }
         reinterpret_cast<std::uint16_t*>(dst)[0] = static_cast<std::uint16_t>(rounded);
+        return;
+    }
+    if (quant_mode == kQuantModeI16) {
+        float rounded = RoundEvenF32(value);
+        if (std::isnan(rounded)) {
+            rounded = 0.0f;
+        } else if (rounded < -32768.0f) {
+            rounded = -32768.0f;
+        } else if (rounded > 32767.0f) {
+            rounded = 32767.0f;
+        }
+        reinterpret_cast<std::int16_t*>(dst)[0] = static_cast<std::int16_t>(rounded);
         return;
     }
     reinterpret_cast<float*>(dst)[0] = value;

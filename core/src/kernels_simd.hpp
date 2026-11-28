@@ -44,6 +44,7 @@ struct ConvGeometry {
     int out_bpe = 1;
     int quant_mode = 20;
     float qmax = 0.0f;
+    bool ftr_offset0 = false;
 };
 
 // Runtime ISA capability probes and human-readable CPU backend identifier.

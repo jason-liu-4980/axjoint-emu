@@ -68,6 +68,9 @@ from .ref_runner import (
     _bilinear_resize_params,
     _dma_read_detail,
     _dma_write_detail,
+    _ftz32,
+    _lower_resize_subip,
+    _resize_cycle_widths,
     _get_addrs,
     _subip_fma,
 )
@@ -283,6 +286,8 @@ class IRConv(IROp):
     is_fc33: bool = False
     pre_pool_oh: int = 1
     pre_pool_ow: int = 1
+    oftr_signed: bool = False
+    ftr_offset0: bool = False
 
     def input_tag_pairs(self) -> List[Tuple[np.ndarray, np.ndarray]]:
         return [(self.x_n, self.x_o)]
@@ -316,6 +321,8 @@ class IRYuvCcm(IROp):
     fmt_42x: int = 0
     M: np.ndarray = field(default_factory=lambda: np.zeros((4, 3), dtype=np.float32))
     O: np.ndarray = field(default_factory=lambda: np.zeros(4, dtype=np.float32))
+    shift: int = 12
+    bit: int = 8
 
     def input_tag_pairs(self) -> List[Tuple[np.ndarray, np.ndarray]]:
         return [(self.y_n, self.y_o), (self.uv_n, self.uv_o)]
@@ -327,12 +334,14 @@ class IRFma(IROp):
     ch_inputs: List[Optional[Tuple[np.ndarray, np.ndarray, Tuple[float, ...]]]] = field(
         default_factory=lambda: [None, None, None, None]
     )
+    ch_in_modes: Tuple[int, int, int, int] = (-1, -1, -1, -1)
     wiring: Tuple[Tuple[int, int, Tuple[float, ...]], ...] = ()
     # Optional stats config: (group_len, times, do_abs, method, scale, pix_rep)
     stats_cfg: Optional[Tuple[int, int, int, int, float, int]] = None
     # Optional IDRC config: (exp_offset, in_sign, out_sign, lut_type, starts_bytes, steps_bytes, lut_bytes)
     idrc_cfg: Optional[Tuple[int, bool, bool, int, bytes, bytes, bytes]] = None
     out_mode: int = 5
+    ftz: bool = False
     mergeable: bool = True
     period: int = 1  # LCM of periodic const/offset lengths for pointwise merge
 
@@ -424,6 +433,7 @@ class IROutputSpec:
     is_u8: bool
     nids: np.ndarray  # shape = tuple(shape)
     offs: np.ndarray  # shape = tuple(shape)
+    out_bpe: int = 4
 
 
 # Merged-IR and integer ONNX compiler
@@ -672,13 +682,81 @@ class AX620AMergedOnnxCompiler:
         self.stats["init_unpack"] += 1
         return _stamp_elem_tags(pid, n_el, 1)
 
-    def _record_area_resize(
+    def _tag_extract(
+        self, nids: np.ndarray, offs: np.ndarray, cfg: Any, in_stride: int, n_lines: int
+    ) -> Tuple[np.ndarray, np.ndarray, int, int]:
+        in_byte = int(cfg.in_byte)
+        out_byte = int(cfg.out_byte)
+        pos_idx = int(cfg.pos) // out_byte
+        if in_byte not in (2, 4, 8, 16) or out_byte not in (1, 2, 4, 8) or out_byte >= in_byte:
+            raise NotImplementedError(f"Unsupported extract in_byte={in_byte} out_byte={out_byte}")
+        ratio = in_byte // out_byte
+        if ratio not in (2, 4, 8, 16) or not (0 <= pos_idx < ratio):
+            raise NotImplementedError(f"Unsupported extract ratio={ratio} pos_idx={pos_idx}")
+        if in_stride <= 0 or n_lines <= 0 or in_stride * n_lines != len(nids):
+            in_stride = len(nids)
+            n_lines = 1
+        in_cycles = (in_stride + 15) // 16
+        n_chunks = (in_cycles * 16) // in_byte
+        out_valid = n_chunks * out_byte
+        out_stride = ((out_valid + 15) // 16) * 16
+        src_n = nids.reshape(n_lines, in_stride)
+        src_o = offs.reshape(n_lines, in_stride)
+        if in_cycles * 16 > in_stride:
+            pad_n = np.full((n_lines, in_cycles * 16), -1, dtype=np.int32)
+            pad_o = np.zeros((n_lines, in_cycles * 16), dtype=np.int32)
+            pad_n[:, :in_stride] = src_n
+            pad_o[:, :in_stride] = src_o
+            src_n, src_o = pad_n, pad_o
+        cn = src_n[:, : n_chunks * in_byte].reshape(n_lines, n_chunks, in_byte)
+        co = src_o[:, : n_chunks * in_byte].reshape(n_lines, n_chunks, in_byte)
+        pn = cn[:, :, pos_idx * out_byte : (pos_idx + 1) * out_byte].reshape(n_lines, out_valid)
+        po = co[:, :, pos_idx * out_byte : (pos_idx + 1) * out_byte].reshape(n_lines, out_valid)
+        out_n = np.full((n_lines, out_stride), -1, dtype=np.int32)
+        out_o = np.zeros((n_lines, out_stride), dtype=np.int32)
+        out_n[:, :out_valid] = pn
+        out_o[:, :out_valid] = po
+        return out_n.reshape(-1), out_o.reshape(-1), out_stride, n_lines
+
+    def _tag_transpose(
         self, nids: np.ndarray, offs: np.ndarray, cfg: Any
     ) -> Tuple[np.ndarray, np.ndarray]:
+        mode = int(cfg.mode) & 0xFF
+        total_cycles = len(nids) // 16
+        out_n = np.full(len(nids), -1, dtype=np.int32)
+        out_o = np.zeros(len(nids), dtype=np.int32)
+        if mode == 0:
+            n_blk = total_cycles // 16
+            used = n_blk * 256
+            if used:
+                out_n[:used] = nids[:used].reshape(n_blk, 16, 16).transpose(0, 2, 1).reshape(-1)
+                out_o[:used] = offs[:used].reshape(n_blk, 16, 16).transpose(0, 2, 1).reshape(-1)
+        elif mode == 1:
+            n_blk = total_cycles // 4
+            used = n_blk * 64
+            if used:
+                out_n[:used] = nids[:used].reshape(n_blk, 4, 16).transpose(0, 2, 1).reshape(-1)
+                out_o[:used] = offs[:used].reshape(n_blk, 4, 16).transpose(0, 2, 1).reshape(-1)
+        elif mode == 2:
+            n_blk = total_cycles // 4
+            used = n_blk * 64
+            if used:
+                out_n[:used] = nids[:used].reshape(n_blk, 16, 4).transpose(0, 2, 1).reshape(-1)
+                out_o[:used] = offs[:used].reshape(n_blk, 16, 4).transpose(0, 2, 1).reshape(-1)
+        elif mode == 3:
+            n_blk = total_cycles // 4
+            used = n_blk * 64
+            if used:
+                out_n[:used] = nids[:used].reshape(n_blk, 4, 4, 4).transpose(0, 2, 1, 3).reshape(-1)
+                out_o[:used] = offs[:used].reshape(n_blk, 4, 4, 4).transpose(0, 2, 1, 3).reshape(-1)
+        else:
+            raise NotImplementedError(f"Unsupported transpose mode={mode}")
+        return out_n, out_o
+
+    def _record_area_resize(
+        self, nids: np.ndarray, offs: np.ndarray, cfg: Any, force_out_cyc: bool = False
+    ) -> Tuple[np.ndarray, np.ndarray]:
         ch = int(cfg.resize_ch)
-        bit = int(cfg.resize_bit)
-        if bit != 16:
-            raise NotImplementedError(f"ONNX area_resize unsupported bit={bit}")
         in_w = int(cfg.resize_in_w)
         in_h = int(cfg.resize_in_h)
         out_w_cfg = int(cfg.resize_out_w)
@@ -686,12 +764,18 @@ class AX620AMergedOnnxCompiler:
         kw = int(round(1.0 / float(cfg.resize_w_ratio)))
         kh = int(round(1.0 / float(cfg.resize_h_ratio)))
         assert kw > 0 and (kw & (kw - 1)) == 0 and kh > 0 and (kh & (kh - 1)) == 0
-        pad_w = kw * ((in_w + kw - 1) // kw)
+        in_w_eff, out_w_eff = _resize_cycle_widths(ch, in_w, out_w_cfg, len(nids), in_h, force_out_cyc)
+        if force_out_cyc and ch in (1, 2, 4, 8):
+            pix_per_cyc = 8 // ch
+            in_cycles = (in_w * ch * 2 + 15) // 16
+            out_cycles = (in_cycles + kw - 1) // kw
+            out_w_eff = out_cycles * pix_per_cyc
+        pad_w = kw * ((in_w_eff + kw - 1) // kw)
         pad_h = kh * ((in_h + kh - 1) // kh)
         oh = out_h_cfg if (out_h_cfg > 0 and out_w_cfg > 0) else (pad_h // kh)
-        ow = out_w_cfg if (out_h_cfg > 0 and out_w_cfg > 0) else (pad_w // kw)
+        ow = out_w_eff if (out_h_cfg > 0 and out_w_cfg > 0) else (pad_w // kw)
 
-        n_in = in_h * in_w * ch
+        n_in = in_h * in_w_eff * ch
         xn, xo = _bytes_to_elem_tags(nids[: n_in * 2], offs[: n_in * 2], np.uint16)
         pid = self._alloc_pid()
         self.ops[pid] = IRAreaResize(
@@ -699,10 +783,10 @@ class AX620AMergedOnnxCompiler:
             op_type="area_resize",
             out_shape=(oh, ow, ch),
             out_bpe=2,
-            x_n=xn.reshape(in_h, in_w, ch),
-            x_o=xo.reshape(in_h, in_w, ch),
+            x_n=xn.reshape(in_h, in_w_eff, ch),
+            x_o=xo.reshape(in_h, in_w_eff, ch),
             in_h=in_h,
-            in_w=in_w,
+            in_w=in_w_eff,
             out_h=oh,
             out_w=ow,
             ch=ch,
@@ -715,25 +799,28 @@ class AX620AMergedOnnxCompiler:
         return _stamp_elem_tags(pid, oh * ow * ch, 2)
 
     def _record_bilinear_resize(
-        self, nids: np.ndarray, offs: np.ndarray, cfg: Any
+        self, nids: np.ndarray, offs: np.ndarray, cfg: Any, force_out_cyc: bool = False
     ) -> Tuple[np.ndarray, np.ndarray]:
         ch, in_h, in_w, out_h, out_w, start_h, step_h, start_w, step_w, in_signed, out_signed = (
             _bilinear_resize_params(cfg)
         )
-        n_in = in_h * in_w * ch
+        in_w_eff, out_w_eff = _resize_cycle_widths(ch, in_w, out_w, len(nids), in_h, force_out_cyc)
+        n_in = in_h * in_w_eff * ch
         xn, xo = _bytes_to_elem_tags(nids[: n_in * 2], offs[: n_in * 2], np.uint16)
+        xn_3d = np.ascontiguousarray(xn.reshape(in_h, in_w_eff, ch)[:, :in_w, :])
+        xo_3d = np.ascontiguousarray(xo.reshape(in_h, in_w_eff, ch)[:, :in_w, :])
         pid = self._alloc_pid()
         self.ops[pid] = IRBilinearResize(
             pid=pid,
             op_type="bilinear_resize",
-            out_shape=(out_h, out_w, ch),
+            out_shape=(out_h, out_w_eff, ch),
             out_bpe=2,
-            x_n=xn.reshape(in_h, in_w, ch),
-            x_o=xo.reshape(in_h, in_w, ch),
+            x_n=xn_3d,
+            x_o=xo_3d,
             in_h=in_h,
             in_w=in_w,
             out_h=out_h,
-            out_w=out_w,
+            out_w=out_w_eff,
             ch=ch,
             start_h=start_h,
             step_h=step_h,
@@ -744,7 +831,7 @@ class AX620AMergedOnnxCompiler:
             align_centers=bool(cfg.align_centers),
         )
         self.stats["init_bilinear_resize"] += 1
-        return _stamp_elem_tags(pid, out_h * out_w * ch, 2)
+        return _stamp_elem_tags(pid, out_h * out_w_eff * ch, 2)
 
     def _record_affine(
         self, nids: np.ndarray, offs: np.ndarray, cfg: Any
@@ -778,7 +865,7 @@ class AX620AMergedOnnxCompiler:
     ) -> Tuple[np.ndarray, np.ndarray]:
         dtype_map = {1: np.uint8, 2: np.int8, 3: np.uint16, 4: np.int16, 5: np.float32}
         ch_inputs: List[Optional[Tuple[np.ndarray, np.ndarray, Tuple[float, ...]]]] = [None, None, None, None]
-        ch_in_modes: List[int] = [0, 0, 0, 0]
+        ch_in_modes: List[int] = [-1, -1, -1, -1]
 
         for idx, st in enumerate(cfg.input_stream):
             if idx >= 4:
@@ -812,9 +899,14 @@ class AX620AMergedOnnxCompiler:
                     to = np.repeat(to.reshape(-1, eb), pr, axis=0).reshape(-1)
 
             dm = int(st.data_mode)
-            dt = np.dtype(dtype_map[dm])
-            en, eo = _bytes_to_elem_tags(tn, to, dt)
-            offs_tup = tuple(float(v) for v in st.offset)
+            if dm == 0:
+                en_b, eo_b = _bytes_to_elem_tags(tn, to, np.uint8)
+                en = np.repeat(en_b, 2)
+                eo = np.repeat(eo_b, 2)
+            else:
+                dt = np.dtype(dtype_map[dm])
+                en, eo = _bytes_to_elem_tags(tn, to, dt)
+            offs_tup = tuple(float(int(v) & 0xFFFF) for v in st.offset)
             ch_inputs[idx] = (en, eo, offs_tup)
             ch_in_modes[idx] = dm
 
@@ -826,7 +918,11 @@ class AX620AMergedOnnxCompiler:
         wiring_dict = {l: (r, c) for l, r, c in wiring_list}
         ri = cfg.res_info
         out_mode = int(ri.data_mode)
-        out_bpe = {1: 1, 3: 2, 5: 4}[out_mode]
+        bw_map = {1: 8, 2: 8, 3: 16, 4: 16, 5: 32}
+        if out_mode not in bw_map:
+            raise NotImplementedError(f"Unsupported FMA output data_mode={out_mode}")
+        bw = bw_map[out_mode]
+        out_bpe = bw // 8
         data_num = int(ri.data_num)
 
         # Stats config
@@ -848,7 +944,7 @@ class AX620AMergedOnnxCompiler:
             if len(c3n) > n_use:
                 ch_inputs[3] = (c3n[:n_use].copy(), c3o[:n_use].copy(), c3off)
 
-        # Compute natural crossbar output length (exact mirror of export_onnx.py)
+        # Compute natural crossbar output length (exact mirror of ref_runner)
         def eval_len(right: int) -> int:
             if 0 <= right <= 3:
                 assert ch_inputs[right] is not None
@@ -875,10 +971,17 @@ class AX620AMergedOnnxCompiler:
 
         y_len_nat = eval_len(wiring_dict[0][0])
 
+        # Exact hardware 16-byte cycle grouping (matches ref_runner._subip_fma)
+        eff_dn = data_num if data_num > 0 else (256 // bw)
+        eff_dn = min(eff_dn, y_len_nat) if y_len_nat > 0 else eff_dn
+        in_stride_elems = (eff_dn + 7) & ~7
+        out_cycles_per_grp = ((bw * eff_dn - 1) >> 7) + 1 if eff_dn > 0 else 1
+        out_stride_bytes = 16 * out_cycles_per_grp
+        n_groups = ((y_len_nat - 1) // in_stride_elems + 1) if (y_len_nat > 0 and in_stride_elems > 0) else 1
+        total_bytes = max(n_groups * out_stride_bytes, data_num * out_bpe if data_num > 0 else 0)
+        is_contiguous_out = (n_groups == 1) or (eff_dn == in_stride_elems and out_stride_bytes == eff_dn * out_bpe)
+
         # Check exact no-op Cast(uint8 -> float32) bypass
-        # Conditions: no stats, wiring is purely [(0, 0, ())], Ch0 has uint8 mode & no offsets,
-        # output is float32, no trailing zero-padding beyond y_len_nat, and all dynamic Ch0
-        # producers are genuine 1-byte uint8 producers
         if (
             stats_cfg is None
             and len(wiring_list) == 1
@@ -888,42 +991,34 @@ class AX620AMergedOnnxCompiler:
             and ch_in_modes[0] == 1
             and len(ch_inputs[0][2]) == 0
             and out_mode == 5
+            and is_contiguous_out
             and (data_num == 0 or data_num <= y_len_nat)
         ):
             c0n, c0o, _ = ch_inputs[0]
-            use_n = data_num if data_num > 0 else y_len_nat
+            use_n = eff_dn if n_groups == 1 else y_len_nat
             c0n = c0n[:use_n]
             c0o = c0o[:use_n]
             u = np.unique(c0n)
             all_u8_prods = all(self.ops[int(p)].out_bpe == 1 for p in u if int(p) >= 0)
             if all_u8_prods:
-                # Re-expand to 4-byte float32 tags
                 out_n = np.repeat(c0n, 4)
                 out_o = np.repeat(c0o, 4)
                 cmask = c0n == -1
                 if np.any(cmask):
-                    # c0o[cmask] already holds IEEE-754 float32 int32 bit patterns
                     c_bytes = np.ascontiguousarray(c0o[cmask].astype(np.int32)).view(np.uint8).reshape(-1, 4)
                     out_o_mat = out_o.reshape(-1, 4)
                     out_o_mat[cmask] = c_bytes.astype(np.int32)
                     out_o = out_o_mat.reshape(-1)
+                if total_bytes > len(out_n):
+                    pad_b = total_bytes - len(out_n)
+                    out_n = np.concatenate([out_n, np.full(pad_b, -1, dtype=np.int32)])
+                    out_o = np.concatenate([out_o, np.zeros(pad_b, dtype=np.int32)])
                 self.stats["bypassed_u8_to_f32_fma"] += 1
                 return out_n, out_o
 
-        # Determine exact produced length vs optional trailing zero padding (`data_num > y_len_nat`)
-        pad_tail = 0
-        if data_num > 0:
-            if y_len_nat >= data_num:
-                y_len = data_num
-            else:
-                # Emit exact producer of length y_len_nat and pad OCM output tags with constant 0.0
-                y_len = y_len_nat
-                pad_tail = data_num - y_len_nat
-        else:
-            y_len = y_len_nat
+        y_len = eff_dn if (is_contiguous_out and n_groups == 1) else y_len_nat
 
         # For pointwise FMAs (no stats), trim every referenced input channel to exact y_len
-        # so pointwise channel lengths match across merged tiles
         if stats_cfg is None:
             for ci in range(4):
                 if ch_inputs[ci] is not None:
@@ -937,8 +1032,11 @@ class AX620AMergedOnnxCompiler:
             if r == 14 and len(cvals) > 1:
                 period = math.lcm(period, len(cvals))
         for ci in range(4):
-            if ch_inputs[ci] is not None and len(ch_inputs[ci][2]) > 0:
-                period = math.lcm(period, 8)
+            if ch_inputs[ci] is not None:
+                if len(ch_inputs[ci][2]) > 0:
+                    period = math.lcm(period, 8)
+                if ch_in_modes[ci] == 0:
+                    period = math.lcm(period, 2)
 
         # Capture IDRC config if used
         idrc_cfg: Optional[Tuple[int, bool, bool, int, bytes, bytes, bytes]] = None
@@ -978,7 +1076,6 @@ class AX620AMergedOnnxCompiler:
                 if ch_inputs[ci] is not None and len(ch_inputs[ci][0]) != y_len:
                     mergeable = False
         else:
-            # Stats FMA mergeable if wiring is purely [(0, 4, ())] (pure stats reduction)
             if not (len(wiring_list) == 1 and wiring_list[0][0] == 0 and wiring_list[0][1] == 4 and len(ch_inputs[3][2]) == 0):
                 mergeable = False
 
@@ -989,21 +1086,37 @@ class AX620AMergedOnnxCompiler:
             out_shape=(y_len,),
             out_bpe=out_bpe,
             ch_inputs=ch_inputs,
+            ch_in_modes=tuple(ch_in_modes),  # type: ignore[arg-type]
             wiring=tuple(wiring_list),
             stats_cfg=stats_cfg,
             idrc_cfg=idrc_cfg,
             out_mode=out_mode,
+            ftz=False,
             mergeable=mergeable,
             period=period,
         )
         self.stats["init_fma"] += 1
 
-        out_n, out_o = _stamp_elem_tags(pid, y_len, out_bpe)
-        if pad_tail > 0:
-            pad_n = np.full(pad_tail * out_bpe, -1, dtype=np.int32)
-            pad_o = np.zeros(pad_tail * out_bpe, dtype=np.int32)
-            out_n = np.concatenate([out_n, pad_n])
-            out_o = np.concatenate([out_o, pad_o])
+        if is_contiguous_out:
+            out_n, out_o = _stamp_elem_tags(pid, y_len, out_bpe)
+            if total_bytes > len(out_n):
+                pad_b = total_bytes - len(out_n)
+                out_n = np.concatenate([out_n, np.full(pad_b, -1, dtype=np.int32)])
+                out_o = np.concatenate([out_o, np.zeros(pad_b, dtype=np.int32)])
+            return out_n, out_o
+
+        raw_n, raw_o = _stamp_elem_tags(pid, y_len, out_bpe)
+        out_n = np.full(total_bytes, -1, dtype=np.int32)
+        out_o = np.zeros(total_bytes, dtype=np.int32)
+        for g in range(n_groups):
+            s0 = g * in_stride_elems
+            s1 = min(y_len, s0 + eff_dn)
+            if s1 <= s0:
+                continue
+            d0 = g * out_stride_bytes
+            cnt_b = (s1 - s0) * out_bpe
+            out_n[d0 : d0 + cnt_b] = raw_n[s0 * out_bpe : s1 * out_bpe]
+            out_o[d0 : d0 + cnt_b] = raw_o[s0 * out_bpe : s1 * out_bpe]
         return out_n, out_o
 
     def _run_dma_subips_tags(
@@ -1013,38 +1126,70 @@ class AX620AMergedOnnxCompiler:
         uv_nids: np.ndarray,
         uv_offs: np.ndarray,
         dma_stream: Any,
+        from_detail: Any = None,
+        to_detail: Any = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        sips = list(dma_stream.sub_ips)
+        in_stride = int(from_detail.subsize) if (from_detail is not None and int(from_detail.subsize) > 0) else len(nids)
+        n_lines = (len(nids) // in_stride) if (in_stride > 0 and len(nids) % in_stride == 0) else 1
+        to_sub = int(to_detail.subsize) if (to_detail is not None and int(to_detail.subsize) > 0) else 0
+        to_tot = to_sub * (int(np.prod(list(to_detail.times))) if (to_detail is not None and to_detail.times) else 1)
+
+        expanded: List[Tuple[str, Any]] = []
+        for sip in dma_stream.sub_ips:
+            for fd, fv in sip.ListFields():
+                if fd.name == "resize":
+                    expanded.extend(_lower_resize_subip(fv))
+                else:
+                    expanded.append((fd.name, fv))
+
         idx = 0
         cur_n, cur_o = nids, offs
-        while idx < len(sips):
-            for fd, fv in sips[idx].ListFields():
-                name = fd.name
-                if name == "yuv_format" and idx + 1 < len(sips) and sips[idx + 1].HasField("ccm"):
-                    cur_n, cur_o = self._record_yuv_ccm(cur_n, cur_o, uv_nids, uv_offs, fv, sips[idx + 1].ccm)
-                    idx += 1
-                elif name == "padding":
-                    cur_n, cur_o = self._tag_padding(cur_n, cur_o, fv)
-                elif name == "byte_crop":
-                    cur_n, cur_o = self._tag_byte_crop(cur_n, cur_o, fv)
-                elif name == "pack":
-                    cur_n, cur_o = self._record_pack(cur_n, cur_o, fv)
-                elif name == "bgr_pack":
-                    cur_n, cur_o = self._tag_bgr_pack(cur_n, cur_o, fv)
-                elif name == "unpack":
-                    cur_n, cur_o = self._record_unpack(cur_n, cur_o, fv)
-                elif name == "bgr_unpack":
-                    cur_n, cur_o = self._tag_bgr_unpack(cur_n, cur_o, fv)
-                elif name == "area_resize":
-                    cur_n, cur_o = self._record_area_resize(cur_n, cur_o, fv)
-                elif name == "bilinear_resize":
-                    cur_n, cur_o = self._record_bilinear_resize(cur_n, cur_o, fv)
-                elif name == "affine":
-                    cur_n, cur_o = self._record_affine(cur_n, cur_o, fv)
-                elif name == "fma":
-                    cur_n, cur_o = self._record_dynamic_fma(cur_n, cur_o, fv)
-                else:
-                    raise NotImplementedError(f"ONNX export unsupported SubIP '{name}'")
+        while idx < len(expanded):
+            name, fv = expanded[idx]
+            next_name = expanded[idx + 1][0] if (idx + 1 < len(expanded)) else None
+            if name == "yuv_format" and idx + 1 < len(expanded) and expanded[idx + 1][0] == "ccm":
+                cur_n, cur_o = self._record_yuv_ccm(cur_n, cur_o, uv_nids, uv_offs, fv, expanded[idx + 1][1])
+                idx += 1
+            elif name == "padding":
+                cur_n, cur_o = self._tag_padding(cur_n, cur_o, fv)
+            elif name == "byte_crop":
+                cur_n, cur_o = self._tag_byte_crop(cur_n, cur_o, fv)
+            elif name == "pack":
+                cur_n, cur_o = self._record_pack(cur_n, cur_o, fv)
+            elif name == "bgr_pack":
+                cur_n, cur_o = self._tag_bgr_pack(cur_n, cur_o, fv)
+            elif name == "unpack":
+                cur_n, cur_o = self._record_unpack(cur_n, cur_o, fv)
+            elif name == "bgr_unpack":
+                cur_n, cur_o = self._tag_bgr_unpack(cur_n, cur_o, fv)
+            elif name == "extract":
+                cur_n, cur_o, in_stride, n_lines = self._tag_extract(cur_n, cur_o, fv, in_stride, n_lines)
+            elif name == "transpose":
+                cur_n, cur_o = self._tag_transpose(cur_n, cur_o, fv)
+            elif name == "area_resize":
+                ch = int(fv.resize_ch)
+                tight_bytes = int(fv.resize_out_h) * int(fv.resize_out_w) * ch * 2
+                force_cyc = (
+                    ch in (1, 2, 4, 8)
+                    and next_name in (None, "area_resize", "bilinear_resize")
+                    and (next_name is not None or to_tot > tight_bytes)
+                )
+                cur_n, cur_o = self._record_area_resize(cur_n, cur_o, fv, force_out_cyc=force_cyc)
+            elif name == "bilinear_resize":
+                ch = int(fv.resize_ch)
+                tight_bytes = int(fv.resize_out_h) * int(fv.resize_out_w) * ch * 2
+                force_cyc = (
+                    ch in (1, 2, 4, 8)
+                    and next_name in (None, "area_resize", "bilinear_resize")
+                    and (next_name is not None or to_tot > tight_bytes)
+                )
+                cur_n, cur_o = self._record_bilinear_resize(cur_n, cur_o, fv, force_out_cyc=force_cyc)
+            elif name == "affine":
+                cur_n, cur_o = self._record_affine(cur_n, cur_o, fv)
+            elif name == "fma":
+                cur_n, cur_o = self._record_dynamic_fma(cur_n, cur_o, fv)
+            else:
+                raise NotImplementedError(f"ONNX export unsupported SubIP '{name}'")
             idx += 1
         return cur_n, cur_o
 
@@ -1088,14 +1233,62 @@ class AX620AMergedOnnxCompiler:
             return src_c.astype(np.int64)
         return None
 
+    def _emit_conv_drc_fma(self, src_pid: int, n_el: int, drc: Any) -> Tuple[int, int]:
+        """Lower ConvDrcParam on a 16-bit Conv output to a pointwise IDRC IRFma."""
+        drc_bw = int(drc.output_bitwidth) or 16
+        if drc_bw not in (8, 16):
+            raise NotImplementedError(f"Unsupported ConvDrc output_bitwidth={drc_bw}")
+        in_sign = bool(drc.input_sign)
+        out_sign = bool(drc.output_sign)
+        starts = np.zeros(16, dtype=np.int64)
+        for i, v in enumerate(drc.start[:16]):
+            starts[i] = int(v) & 0xFFFF
+        steps = np.zeros(16, dtype=np.int64)
+        for i, v in enumerate(drc.step[:16]):
+            steps[i] = int(v) & 0xFFFFFFFF
+        lut = np.zeros(257, dtype=np.int64)
+        for i, v in enumerate(drc.lut_data[:257]):
+            lut[i] = int(v) & 0xFFFF
+        if drc_bw == 8:
+            lut_type = 5
+        elif in_sign or out_sign:
+            lut_type = 4
+        else:
+            lut_type = 3
+        drc_out_bpe = drc_bw // 8
+        drc_out_mode = 3 if drc_bw == 16 else 1
+        in_n = np.full(n_el, src_pid, dtype=np.int32)
+        in_o = np.arange(n_el, dtype=np.int32)
+        drc_pid = self._alloc_pid()
+        self.ops[drc_pid] = IRFma(
+            pid=drc_pid,
+            op_type="fma",
+            out_shape=(n_el,),
+            out_bpe=drc_out_bpe,
+            ch_inputs=[(in_n, in_o, ()), None, None, None],
+            ch_in_modes=(3, -1, -1, -1),
+            wiring=((0, 13, ()), (8, 0, ())),
+            stats_cfg=None,
+            idrc_cfg=(0, in_sign, out_sign, lut_type, starts.tobytes(), steps.tobytes(), lut.tobytes()),
+            out_mode=drc_out_mode,
+            ftz=False,
+            mergeable=True,
+            period=1,
+        )
+        self.stats["init_conv_drc"] += 1
+        return drc_pid, drc_out_bpe
+
+    def _read_conv_add_tags(self, ain: Any) -> Tuple[np.ndarray, np.ndarray]:
+        tn, to = _tag_read_detail(self.ocm_nid, self.ocm_off, ain.from_ocm)
+        lc, w_in, c_in, bit = int(ain.line_count), int(ain.width), int(ain.c), int(ain.bit)
+        row_b = (w_in * c_in * bit) // 8
+        if len(tn) != lc * row_b:
+            tn = tn.reshape(lc, -1)[:, :row_b].reshape(-1)
+            to = to.reshape(lc, -1)[:, :row_b].reshape(-1)
+        return tn, to
+
     def _record_conv(self, conv: Any) -> None:
         assert self._fetched is not None
-        if conv.HasField("add_input"):
-            raise NotImplementedError("ConvCmd.add_input (fused conv-add) is not yet supported")
-        if bool(conv.yuv2bgr):
-            raise NotImplementedError("ConvCmd.yuv2bgr is not yet supported")
-        if int(conv.fp32_add_mode) != 0:
-            raise NotImplementedError(f"Unsupported ConvCmd.fp32_add_mode={conv.fp32_add_mode}")
         raw_w, ic, oc, w_bit, if_bit = self._fetched
         bh = max(1, int(conv.batch_h_cnt))
         sh = max(1, int(conv.l_stride))
@@ -1104,31 +1297,92 @@ class AX620AMergedOnnxCompiler:
         out_lc = int(conv.output_lc)
         out_w = int(conv.output_width)
         is_1x1_opt = bool(conv.conv_1x1_opt)
-        is_fc_3x3 = (sh == 3 and sw == 3 and out_w == 1 and int(conv.inputs[0].line_count) == 1 and not is_1x1_opt)
+        is_yuv2bgr = bool(conv.yuv2bgr)
 
-        in_bit = int(conv.inputs[0].bit)
-        in_bpe = in_bit // 8
-        in_dt = np.uint16 if in_bit == 16 else np.uint8
-
-        in_n_list: List[np.ndarray] = []
-        in_o_list: List[np.ndarray] = []
-        for inp in conv.inputs:
-            if bool(inp.unpool) or bool(inp.resize):
-                raise NotImplementedError(
-                    f"ConvInput unpool={inp.unpool}/resize={inp.resize} is not yet supported"
-                )
+        if is_yuv2bgr:
+            inp = conv.inputs[0]
             tn, to = _tag_read_detail(self.ocm_nid, self.ocm_off, inp.from_ocm)
-            lc, w_in, c_in, bit = int(inp.line_count), int(inp.width), int(inp.c), int(inp.bit)
-            bpe = bit // 8
-            row_b = w_in * c_in * bpe
+            lc, w_in, bit = int(inp.line_count), int(inp.width), int(inp.bit)
+            if bit not in (8, 16):
+                raise NotImplementedError(f"Unsupported ConvCmd.yuv2bgr bit={bit}")
+            in_bpe = bit // 8
+            in_dt = np.uint16 if bit == 16 else np.uint8
+            row_b = w_in * in_bpe
             if len(tn) != lc * row_b:
                 tn = tn.reshape(lc, -1)[:, :row_b].reshape(-1)
                 to = to.reshape(lc, -1)[:, :row_b].reshape(-1)
-            in_n_list.append(tn.reshape(lc, w_in, c_in, bpe))
-            in_o_list.append(to.reshape(lc, w_in, c_in, bpe))
+            h_img = (lc * 2) // 3
+            uv_h = h_img // 2
+            y_b = h_img * w_in * in_bpe
+            uv_b = uv_h * w_in * in_bpe
+            yn_e, yo_e = _bytes_to_elem_tags(tn[:y_b], to[:y_b], in_dt)
+            uvn_e, uvo_e = _bytes_to_elem_tags(tn[y_b : y_b + uv_b], to[y_b : y_b + uv_b], in_dt)
+            M_q14 = np.array(
+                [
+                    [16384.0, 29035.0, 16.0],
+                    [16384.0, -5632.0, -11701.0],
+                    [16384.0, -16.0, 22965.0],
+                    [0.0, 0.0, 0.0],
+                ],
+                dtype=np.float32,
+            )
+            O_q14 = np.array([-3718528.0, 2218624.0, -2937472.0, 0.0], dtype=np.float32)
+            ypid = self._alloc_pid()
+            self.ops[ypid] = IRYuvCcm(
+                pid=ypid,
+                op_type="yuv_ccm",
+                out_shape=(h_img, w_in, 4),
+                out_bpe=in_bpe,
+                y_n=yn_e.reshape(h_img, w_in),
+                y_o=yo_e.reshape(h_img, w_in),
+                uv_n=uvn_e.reshape(uv_h, w_in),
+                uv_o=uvo_e.reshape(uv_h, w_in),
+                fmt_42x=0,
+                M=M_q14,
+                O=O_q14,
+                shift=14,
+                bit=bit,
+            )
+            self.stats["init_yuv_ccm"] += 1
+            yuv_n, yuv_o = _stamp_elem_tags(ypid, h_img * w_in * 4, in_bpe)
+            x_n = yuv_n.reshape(h_img, w_in, 4, in_bpe)
+            x_o = yuv_o.reshape(h_img, w_in, 4, in_bpe)
+            is_fc_3x3 = False
+        else:
+            in_bit = int(conv.inputs[0].bit)
+            if in_bit not in (8, 16):
+                raise NotImplementedError(f"Unsupported conv input bit={in_bit}")
+            in_bpe = in_bit // 8
+            in_dt = np.uint16 if in_bit == 16 else np.uint8
 
-        x_n = in_n_list[0] if len(in_n_list) == 1 else np.concatenate(in_n_list, axis=2)
-        x_o = in_o_list[0] if len(in_o_list) == 1 else np.concatenate(in_o_list, axis=2)
+            # Hardware routes non-unpool inputs before unpool inputs.
+            ordered_inputs = [inp for inp in conv.inputs if not bool(inp.unpool)] + [
+                inp for inp in conv.inputs if bool(inp.unpool)
+            ]
+            in_n_list: List[np.ndarray] = []
+            in_o_list: List[np.ndarray] = []
+            for inp in ordered_inputs:
+                tn, to = _tag_read_detail(self.ocm_nid, self.ocm_off, inp.from_ocm)
+                lc, w_in, c_in, bit = int(inp.line_count), int(inp.width), int(inp.c), int(inp.bit)
+                bpe = bit // 8
+                row_b = w_in * c_in * bpe
+                if len(tn) != lc * row_b:
+                    tn = tn.reshape(lc, -1)[:, :row_b].reshape(-1)
+                    to = to.reshape(lc, -1)[:, :row_b].reshape(-1)
+                an = tn.reshape(lc, w_in, c_in, bpe)
+                ao = to.reshape(lc, w_in, c_in, bpe)
+                if bool(inp.unpool):
+                    un = np.full((lc * 2, w_in * 2, c_in, bpe), -1, dtype=np.int32)
+                    uo = np.zeros((lc * 2, w_in * 2, c_in, bpe), dtype=np.int32)
+                    un[0::2, 0::2, :, :] = an
+                    uo[0::2, 0::2, :, :] = ao
+                    an, ao = un, uo
+                in_n_list.append(an)
+                in_o_list.append(ao)
+
+            x_n = in_n_list[0] if len(in_n_list) == 1 else np.concatenate(in_n_list, axis=2)
+            x_o = in_o_list[0] if len(in_o_list) == 1 else np.concatenate(in_o_list, axis=2)
+            is_fc_3x3 = (sh == 3 and sw == 3 and out_w == 1 and x_n.shape[0] == 1 and not is_1x1_opt)
 
         if bh > 1:
             h_each = x_n.shape[0] // bh
@@ -1166,10 +1420,15 @@ class AX620AMergedOnnxCompiler:
         N, H, W, C, _ = x_n.shape
 
         # Unpack weights
+        ftr_offset = int(conv.conv_ftr_offset)
+        if ftr_offset not in (0, 1):
+            raise NotImplementedError(f"Unsupported conv_ftr_offset={ftr_offset}")
+        ftr_offset0 = (ftr_offset == 0)
+
         w_raw, bias, scale = self._unpack_wbt_cached(raw_w, ic, oc, w_bit, if_bit)
         w_sym = (2 * w_raw - ((1 << w_bit) - 1)).astype(np.int64)
         if is_1x1_opt:
-            if int(conv.conv_ftr_offset) == 1:
+            if ftr_offset == 1:
                 w_sym[:, :, 1, 0] -= 1
                 w_sym[:, :, 2, 2] -= 1
             w_rev = w_sym.reshape(oc, ic, 9)[:, :, ::-1]
@@ -1181,7 +1440,7 @@ class AX620AMergedOnnxCompiler:
             pt = pb = pl = pr = 0
             kh, kw = 1, 1
         else:
-            if int(conv.conv_ftr_offset) == 1:
+            if ftr_offset == 1:
                 w_sym -= 1
             w_eff = np.ascontiguousarray(w_sym[:, :, ::-1, ::-1])
             conv_sh, conv_sw = sh, sw
@@ -1191,8 +1450,12 @@ class AX620AMergedOnnxCompiler:
             pr = 1 if conv.padding_right else 0
             kh, kw = 3, 3
 
-        assert np.all((w_eff & 1) == 0), "Expected even w_eff when conv_ftr_offset == 1"
-        w_c_i64 = w_eff >> 1
+        if ftr_offset0:
+            assert np.all((w_eff & 1) == 1), "Expected odd w_eff when conv_ftr_offset == 0"
+            w_c_i64 = (w_eff - 1) >> 1
+        else:
+            assert np.all((w_eff & 1) == 0), "Expected even w_eff when conv_ftr_offset == 1"
+            w_c_i64 = w_eff >> 1
         if out_ch < oc:
             w_c_i64 = np.ascontiguousarray(w_c_i64[:out_ch])
             scale_use = np.ascontiguousarray(scale[:out_ch], dtype=np.float32)
@@ -1204,11 +1467,14 @@ class AX620AMergedOnnxCompiler:
         w_c = w_c_i64.astype(np.int8)
 
         pm = int(conv.post_process_mode)
+        fp32_add_mode = int(conv.fp32_add_mode)
+        oftr_signed = bool(conv.oftr_bit16_signed)
         out_bit = int(conv.output_bit)
         lp = max(1, int(conv.l_pooling))
         pp = max(1, int(conv.p_pooling))
         pv_raw = int(conv.padding_value[0]) if len(conv.padding_value) > 0 else 0
-        out_bpe = {20: 1, 23: 2, 26: 4}[pm]
+        if pm not in (20, 23, 24, 25, 26):
+            raise NotImplementedError(f"Unsupported post_process_mode={pm}")
 
         pre_pool_oh = H if is_1x1_opt else ((H + pt + pb - kh) // conv_sh + 1)
         pre_pool_ow = W if is_1x1_opt else ((W + pl + pr - kw) // conv_sw + 1)
@@ -1225,57 +1491,65 @@ class AX620AMergedOnnxCompiler:
         self.stats["init_conv"] += 1
 
         # 1. Exact bit-exact identity / channel-select Conv check
-        src_c = self._check_exact_identity_conv(
-            w_c, scale_use, bias_use, is_1x1_opt, is_fc_3x3, if_bit, pm, out_bit
-        )
-        if src_c is not None:
-            if is_1x1_opt:
-                h_idx = np.arange(pre_pool_oh, dtype=np.int64)
-                w_idx = np.arange(pre_pool_ow, dtype=np.int64)
-            else:
-                h_idx = np.arange(pre_pool_oh, dtype=np.int64) * conv_sh + (1 - pt)
-                w_idx = np.arange(pre_pool_ow, dtype=np.int64) * conv_sw + (1 - pl)
-            if (
-                h_idx.size > 0
-                and w_idx.size > 0
-                and int(h_idx.min()) >= 0
-                and int(h_idx.max()) < H
-                and int(w_idx.min()) >= 0
-                and int(w_idx.max()) < W
-            ):
-                # Crop to exact elements read by MaxPool (or full output if lp==pp==1)
-                if lp == 1 and pp == 1:
-                    # Pure copy/slice: forward original byte tags directly to OCM without emitting ops.
-                    sel_n = np.ascontiguousarray(x_n[:, h_idx][:, :, w_idx][:, :, :, src_c, :]).reshape(-1)
-                    sel_o = np.ascontiguousarray(x_o[:, h_idx][:, :, w_idx][:, :, :, src_c, :]).reshape(-1)
-                    _tag_write_detail(self.ocm_nid, self.ocm_off, conv.output_ocm, sel_n, sel_o)
-                    self.stats["bypassed_identity_conv"] += 1
-                    return
+        if not ftr_offset0 and fp32_add_mode == 0 and pm == 20 and not oftr_signed:
+            src_c = self._check_exact_identity_conv(
+                w_c, scale_use, bias_use, is_1x1_opt, is_fc_3x3, if_bit, pm, out_bit
+            )
+            if src_c is not None:
+                if is_1x1_opt:
+                    h_idx = np.arange(pre_pool_oh, dtype=np.int64)
+                    w_idx = np.arange(pre_pool_ow, dtype=np.int64)
                 else:
-                    # Pure MaxPool: crop to out_h*lp x out_w*pp so adjacent MaxPool tiles can merge.
-                    h_use = h_idx[: out_h * lp]
-                    w_use = w_idx[: out_w * pp]
-                    mp_n = np.ascontiguousarray(en4[:, h_use][:, :, w_use][:, :, :, src_c])
-                    mp_o = np.ascontiguousarray(eo4[:, h_use][:, :, w_use][:, :, :, src_c])
-                    pid = self._alloc_pid()
-                    self.ops[pid] = IRMaxPool(
-                        pid=pid,
-                        op_type="maxpool",
-                        out_shape=(N, out_h, out_w, out_ch),
-                        out_bpe=1,
-                        x_n=mp_n,
-                        x_o=mp_o,
-                        lp=lp,
-                        pp=pp,
-                    )
-                    self.stats["lowered_id_conv_to_maxpool"] += 1
-                    out_n, out_o = _stamp_elem_tags(pid, out_lc * out_w * out_ch, 1)
-                    _tag_write_detail(self.ocm_nid, self.ocm_off, conv.output_ocm, out_n, out_o)
-                    return
+                    h_idx = np.arange(pre_pool_oh, dtype=np.int64) * conv_sh + (1 - pt)
+                    w_idx = np.arange(pre_pool_ow, dtype=np.int64) * conv_sw + (1 - pl)
+                if (
+                    h_idx.size > 0
+                    and w_idx.size > 0
+                    and int(h_idx.min()) >= 0
+                    and int(h_idx.max()) < H
+                    and int(w_idx.min()) >= 0
+                    and int(w_idx.max()) < W
+                ):
+                    if lp == 1 and pp == 1:
+                        sel_n = np.ascontiguousarray(x_n[:, h_idx][:, :, w_idx][:, :, :, src_c, :]).reshape(-1)
+                        sel_o = np.ascontiguousarray(x_o[:, h_idx][:, :, w_idx][:, :, :, src_c, :]).reshape(-1)
+                        _tag_write_detail(self.ocm_nid, self.ocm_off, conv.output_ocm, sel_n, sel_o)
+                        self.stats["bypassed_identity_conv"] += 1
+                        return
+                    else:
+                        h_use = h_idx[: out_h * lp]
+                        w_use = w_idx[: out_w * pp]
+                        mp_n = np.ascontiguousarray(en4[:, h_use][:, :, w_use][:, :, :, src_c])
+                        mp_o = np.ascontiguousarray(eo4[:, h_use][:, :, w_use][:, :, :, src_c])
+                        pid = self._alloc_pid()
+                        self.ops[pid] = IRMaxPool(
+                            pid=pid,
+                            op_type="maxpool",
+                            out_shape=(N, out_h, out_w, out_ch),
+                            out_bpe=1,
+                            x_n=mp_n,
+                            x_o=mp_o,
+                            lp=lp,
+                            pp=pp,
+                        )
+                        self.stats["lowered_id_conv_to_maxpool"] += 1
+                        out_n, out_o = _stamp_elem_tags(pid, out_lc * out_w * out_ch, 1)
+                        _tag_write_detail(self.ocm_nid, self.ocm_off, conv.output_ocm, out_n, out_o)
+                        return
 
-        # 2. Lower `is_fc_3x3` (stride-3x3 packed 1x1/FC) to pruned `1x1` Conv,
-        #    dropping trailing zero-weight OCM read-ahead slots (e.g. 288 -> 128).
-        if is_fc_3x3 and lp == 1 and pp == 1 and pt == 0 and pb == 0 and pl == 0 and pr == 0 and W == 3 and H % 3 == 0:
+        # 2. Lower `is_fc_3x3` (stride-3x3 packed 1x1/FC) to pruned `1x1` Conv
+        if (
+            not ftr_offset0
+            and is_fc_3x3
+            and lp == 1
+            and pp == 1
+            and pt == 0
+            and pb == 0
+            and pl == 0
+            and pr == 0
+            and W == 3
+            and H % 3 == 0
+        ):
             L_fc = H // 3
             en_fc = en4.reshape(N, L_fc, 1, 9 * C)
             eo_fc = eo4.reshape(N, L_fc, 1, 9 * C)
@@ -1292,23 +1566,20 @@ class AX620AMergedOnnxCompiler:
             pre_pool_oh, pre_pool_ow = L_fc, 1
             self.stats["lowered_fc33_to_1x1"] += 1
 
-        # 3. Detect diagonal depthwise weights (`group = C`).
+        # 3. Detect diagonal depthwise weights (`group = C`), skipped when ftr_offset0 (w_c==0 means w_eff==+1)
         group = 1
-        if out_ch == C and C > 1 and not is_fc_3x3:
-            nz = np.any(w_c != 0, axis=(2, 3))  # (C, C)
+        if not ftr_offset0 and out_ch == C and C > 1 and not is_fc_3x3:
+            nz = np.any(w_c != 0, axis=(2, 3))
             diag_mask = np.eye(C, dtype=bool)
             if not np.any(nz & ~diag_mask):
-                # Diagonal: compress (C, C, kh, kw) -> (C, 1, kh, kw) with group=C
                 idx_c = np.arange(C)
                 w_c = np.ascontiguousarray(w_c[idx_c, idx_c, :, :][:, None, :, :])
                 group = C
                 self.stats["lowered_depthwise_conv"] += 1
 
-        # 3. Trim dead zero-weight constant-padding trailing channels (if group == 1 and not is_fc_3x3)
-        if group == 1 and not is_fc_3x3 and C > 1:
-            # Trim trailing channels where weights are zero and input is constant padding (nid == -1),
-            # keeping active channel indexing contiguous.
-            c_active = np.any(w_c != 0, axis=(0, 2, 3))  # (C,)
+        # 4. Trim dead zero-weight constant-padding trailing channels
+        if not ftr_offset0 and group == 1 and not is_fc_3x3 and C > 1:
+            c_active = np.any(w_c != 0, axis=(0, 2, 3))
             c_const = np.all(en4 == -1, axis=(0, 1, 2))
             dead_tail = (~c_active) & c_const
             keep_c = C
@@ -1320,9 +1591,229 @@ class AX620AMergedOnnxCompiler:
                 w_c = np.ascontiguousarray(w_c[:, :keep_c, :, :])
                 self.stats["trimmed_dead_pad_channels"] += 1
 
-        if pm == 23 and bool(conv.oftr_bit16_signed):
-            raise NotImplementedError("Signed 16-bit Conv output (oftr_bit16_signed=True) is not yet supported in IR compiler")
+        # Path A: ConvCmd.fp32_add_mode (1=f32, 2=u8, 3=u4, 4=i16) -> IRConv(pm=26) + IRFma(Add, ftz=True)
+        if fp32_add_mode != 0:
+            if pm not in (20, 23, 26):
+                raise NotImplementedError(f"ConvCmd.fp32_add_mode={fp32_add_mode} unsupported with pm={pm}")
+            assert conv.HasField("add_input"), "fp32_add_mode requires ConvCmd.add_input"
+            if conv.HasField("drc") and pm != 23:
+                raise NotImplementedError(f"ConvDrc with post_process_mode={pm} is not supported")
 
+            conv_pid = self._alloc_pid()
+            op = IRConv(
+                pid=conv_pid,
+                op_type="conv",
+                out_shape=(N, pre_pool_oh, pre_pool_ow, out_ch),
+                out_bpe=4,
+                x_n=en4,
+                x_o=eo4,
+                w_c=w_c,
+                scale=np.ascontiguousarray(_ftz32(scale_use), dtype=np.float32),
+                bias=np.full(out_ch, -0.0, dtype=np.float32),
+                group=group,
+                sh=conv_sh,
+                sw=conv_sw,
+                pt=pt,
+                pb=pb,
+                pl=pl,
+                pr=pr,
+                pv_raw=pv_raw,
+                if_bit=if_bit,
+                pm=26,
+                out_bit=32,
+                lp=1,
+                pp=1,
+                is_1x1=is_1x1_opt,
+                is_fc33=is_fc_3x3,
+                pre_pool_oh=pre_pool_oh,
+                pre_pool_ow=pre_pool_ow,
+                oftr_signed=False,
+                ftr_offset0=ftr_offset0,
+            )
+            op.recompute_w_hash()
+            self.ops[conv_pid] = op
+
+            n_pre = N * pre_pool_oh * pre_pool_ow * out_ch
+            an, ao = self._read_conv_add_tags(conv.add_input)
+            if fp32_add_mode == 1:
+                a_en, a_eo = _bytes_to_elem_tags(an[: n_pre * 4], ao[: n_pre * 4], np.float32)
+                add_dm = 5
+            elif fp32_add_mode == 2:
+                a_en, a_eo = _bytes_to_elem_tags(an[:n_pre], ao[:n_pre], np.uint8)
+                add_dm = 1
+            elif fp32_add_mode == 3:
+                b_en, b_eo = _bytes_to_elem_tags(an[: n_pre // 2], ao[: n_pre // 2], np.uint8)
+                a_en, a_eo = np.repeat(b_en, 2), np.repeat(b_eo, 2)
+                add_dm = 0
+            elif fp32_add_mode == 4:
+                a_en, a_eo = _bytes_to_elem_tags(an[: n_pre * 2], ao[: n_pre * 2], np.int16)
+                add_dm = 4
+            else:
+                raise NotImplementedError(f"Unsupported ConvCmd.fp32_add_mode={fp32_add_mode}")
+
+            fma_om = 5 if pm == 26 else (1 if pm == 20 else (4 if oftr_signed else 3))
+            fma_bpe = {1: 1, 3: 2, 4: 2, 5: 4}[fma_om]
+            c0_n = np.full(n_pre, conv_pid, dtype=np.int32)
+            c0_o = np.arange(n_pre, dtype=np.int32)
+            fma_pid = self._alloc_pid()
+            self.ops[fma_pid] = IRFma(
+                pid=fma_pid,
+                op_type="fma",
+                out_shape=(n_pre,),
+                out_bpe=fma_bpe,
+                ch_inputs=[(c0_n, c0_o, ()), (a_en, a_eo, ()), None, None],
+                ch_in_modes=(5, add_dm, -1, -1),
+                wiring=((0, 6, ()), (2, 0, ()), (3, 1, ())),
+                stats_cfg=None,
+                idrc_cfg=None,
+                out_mode=fma_om,
+                ftz=True,
+                mergeable=True,
+                period=2 if add_dm == 0 else 1,
+            )
+            self.stats["init_fma"] += 1
+
+            cur_pid, cur_bpe = fma_pid, fma_bpe
+            if pm == 23 and conv.HasField("drc"):
+                cur_pid, cur_bpe = self._emit_conv_drc_fma(fma_pid, n_pre, conv.drc)
+            elif pm == 20 and (lp > 1 or pp > 1):
+                mp_n = np.full((N, pre_pool_oh, pre_pool_ow, out_ch), fma_pid, dtype=np.int32)
+                mp_o = np.arange(n_pre, dtype=np.int32).reshape(N, pre_pool_oh, pre_pool_ow, out_ch)
+                mp_n = np.ascontiguousarray(mp_n[:, : out_h * lp, : out_w * pp, :])
+                mp_o = np.ascontiguousarray(mp_o[:, : out_h * lp, : out_w * pp, :])
+                mp_pid = self._alloc_pid()
+                self.ops[mp_pid] = IRMaxPool(
+                    pid=mp_pid,
+                    op_type="maxpool",
+                    out_shape=(N, out_h, out_w, out_ch),
+                    out_bpe=1,
+                    x_n=mp_n,
+                    x_o=mp_o,
+                    lp=lp,
+                    pp=pp,
+                )
+                cur_pid, cur_bpe = mp_pid, 1
+
+            out_n, out_o = _stamp_elem_tags(cur_pid, out_lc * out_w * out_ch, cur_bpe)
+            _tag_write_detail(self.ocm_nid, self.ocm_off, conv.output_ocm, out_n, out_o)
+            return
+
+        # Path B: ConvCmd.add_input integer add (pm=24 raw int16, pm=25 scaled 16-bit + optional ConvDrc)
+        if pm in (24, 25):
+            assert conv.HasField("add_input"), f"post_process_mode={pm} requires ConvCmd.add_input"
+            conv_signed = True if pm == 24 else oftr_signed
+            conv_scale = np.ones(out_ch, dtype=np.float32) if pm == 24 else scale_use
+            conv_bias = np.zeros(out_ch, dtype=np.float32) if pm == 24 else bias_use
+            conv_pid = self._alloc_pid()
+            op = IRConv(
+                pid=conv_pid,
+                op_type="conv",
+                out_shape=(N, out_h, out_w, out_ch),
+                out_bpe=2,
+                x_n=en4,
+                x_o=eo4,
+                w_c=w_c,
+                scale=conv_scale,
+                bias=conv_bias,
+                group=group,
+                sh=conv_sh,
+                sw=conv_sw,
+                pt=pt,
+                pb=pb,
+                pl=pl,
+                pr=pr,
+                pv_raw=pv_raw,
+                if_bit=if_bit,
+                pm=23,
+                out_bit=16,
+                lp=1,
+                pp=1,
+                is_1x1=is_1x1_opt,
+                is_fc33=is_fc_3x3,
+                pre_pool_oh=pre_pool_oh,
+                pre_pool_ow=pre_pool_ow,
+                oftr_signed=conv_signed,
+                ftr_offset0=ftr_offset0,
+            )
+            op.recompute_w_hash()
+            self.ops[conv_pid] = op
+
+            n_el = out_lc * out_w * out_ch
+            if conv.HasField("drc"):
+                y_pid, _ = self._emit_conv_drc_fma(conv_pid, n_el, conv.drc)
+                y_dm = 4 if bool(conv.drc.output_sign) else 3
+            else:
+                y_pid = conv_pid
+                y_dm = 4 if conv_signed else 3
+
+            plus_mode = int(conv.plus_mode)
+            if plus_mode not in (0, 1, 2, 3):
+                raise NotImplementedError(f"Unsupported ConvCmd.plus_mode={plus_mode}")
+            add_signed = bool(conv.conv_add_iftr_signed)
+            add_ch = out_ch if plus_mode in (0, 2) else (out_ch // 2)
+            add_dt = (np.int16 if add_signed else np.uint16) if plus_mode in (0, 1) else np.uint8
+            add_dm = (4 if add_signed else 3) if plus_mode in (0, 1) else 1
+            add_bpe = 2 if plus_mode in (0, 1) else 1
+            n_add = out_lc * out_w * add_ch
+            an, ao = self._read_conv_add_tags(conv.add_input)
+            a_en, a_eo = _bytes_to_elem_tags(an[: n_add * add_bpe], ao[: n_add * add_bpe], add_dt)
+
+            if plus_mode in (0, 2):
+                y_n = np.full(n_el, y_pid, dtype=np.int32)
+                y_o = np.arange(n_el, dtype=np.int32)
+                add_pid = self._alloc_pid()
+                self.ops[add_pid] = IRFma(
+                    pid=add_pid,
+                    op_type="fma",
+                    out_shape=(n_el,),
+                    out_bpe=2,
+                    ch_inputs=[(y_n, y_o, ()), (a_en, a_eo, ()), None, None],
+                    ch_in_modes=(y_dm, add_dm, -1, -1),
+                    wiring=((0, 6, ()), (2, 0, ()), (3, 1, ())),
+                    stats_cfg=None,
+                    idrc_cfg=None,
+                    out_mode=3,
+                    ftz=False,
+                    mergeable=True,
+                    period=1,
+                )
+                self.stats["init_fma"] += 1
+                out_n, out_o = _stamp_elem_tags(add_pid, n_el, 2)
+            else:
+                act_c = [8 * g + j for g in range(add_ch // 4) for j in range(4)]
+                y_grid_o = np.arange(n_el, dtype=np.int32).reshape(out_lc, out_w, out_ch)
+                y_act_o = np.ascontiguousarray(y_grid_o[:, :, act_c]).reshape(-1)
+                y_act_n = np.full(n_add, y_pid, dtype=np.int32)
+                add_pid = self._alloc_pid()
+                self.ops[add_pid] = IRFma(
+                    pid=add_pid,
+                    op_type="fma",
+                    out_shape=(n_add,),
+                    out_bpe=2,
+                    ch_inputs=[(y_act_n, y_act_o, ()), (a_en, a_eo, ()), None, None],
+                    ch_in_modes=(y_dm, add_dm, -1, -1),
+                    wiring=((0, 6, ()), (2, 0, ()), (3, 1, ())),
+                    stats_cfg=None,
+                    idrc_cfg=None,
+                    out_mode=3,
+                    ftz=False,
+                    mergeable=True,
+                    period=1,
+                )
+                self.stats["init_fma"] += 1
+                full_n, full_o = _stamp_elem_tags(y_pid, n_el, 2)
+                full_n = full_n.reshape(out_lc, out_w, out_ch, 2)
+                full_o = full_o.reshape(out_lc, out_w, out_ch, 2)
+                add_n, add_o = _stamp_elem_tags(add_pid, n_add, 2)
+                full_n[:, :, act_c, :] = add_n.reshape(out_lc, out_w, add_ch, 2)
+                full_o[:, :, act_c, :] = add_o.reshape(out_lc, out_w, add_ch, 2)
+                out_n = full_n.reshape(-1)
+                out_o = full_o.reshape(-1)
+            _tag_write_detail(self.ocm_nid, self.ocm_off, conv.output_ocm, out_n, out_o)
+            return
+
+        # Path C: standard Conv (pm=20/23/26) + optional ConvDrc
+        out_bpe = {20: 1, 23: 2, 26: 4}[pm]
         pid = self._alloc_pid()
         op = IRConv(
             pid=pid,
@@ -1351,6 +1842,8 @@ class AX620AMergedOnnxCompiler:
             is_fc33=is_fc_3x3,
             pre_pool_oh=pre_pool_oh,
             pre_pool_ow=pre_pool_ow,
+            oftr_signed=(pm == 23 and oftr_signed),
+            ftr_offset0=ftr_offset0,
         )
         op.recompute_w_hash()
         self.ops[pid] = op
@@ -1358,45 +1851,8 @@ class AX620AMergedOnnxCompiler:
         if conv.HasField("drc"):
             if pm != 23:
                 raise NotImplementedError(f"ConvDrc with post_process_mode={pm} is not supported")
-            drc = conv.drc
-            if bool(drc.input_sign) or bool(drc.output_sign):
-                raise NotImplementedError(
-                    f"Signed ConvDrc (input_sign={drc.input_sign}, output_sign={drc.output_sign}) is not yet supported in IR compiler"
-                )
-            drc_bw = int(drc.output_bitwidth) or 16
-            if drc_bw not in (8, 16):
-                raise NotImplementedError(f"Unsupported ConvDrc output_bitwidth={drc_bw}")
-            starts = np.zeros(16, dtype=np.int64)
-            for i, v in enumerate(drc.start[:16]):
-                starts[i] = int(v) & 0xFFFF
-            steps = np.zeros(16, dtype=np.int64)
-            for i, v in enumerate(drc.step[:16]):
-                steps[i] = int(v) & 0xFFFFFFFF
-            lut = np.zeros(257, dtype=np.int64)
-            for i, v in enumerate(drc.lut_data[:257]):
-                lut[i] = int(v) & 0xFFFF
-            if drc_bw == 8 and int(lut.max()) > 255:
-                raise NotImplementedError("8-bit ConvDrc with >8-bit LUT entries is not supported in IR compiler")
             n_el = out_lc * out_w * out_ch
-            drc_out_bpe = drc_bw // 8
-            drc_out_mode = 3 if drc_bw == 16 else 1
-            in_n = np.full(n_el, pid, dtype=np.int32)
-            in_o = np.arange(n_el, dtype=np.int32)
-            drc_pid = self._alloc_pid()
-            self.ops[drc_pid] = IRFma(
-                pid=drc_pid,
-                op_type="fma",
-                out_shape=(n_el,),
-                out_bpe=drc_out_bpe,
-                ch_inputs=[(in_n, in_o, ()), None, None, None],
-                wiring=((0, 13, ()), (8, 0, ())),
-                stats_cfg=None,
-                idrc_cfg=(0, False, False, 3, starts.tobytes(), steps.tobytes(), lut.tobytes()),
-                out_mode=drc_out_mode,
-                mergeable=True,
-                period=1,
-            )
-            self.stats["init_conv_drc"] += 1
+            drc_pid, drc_out_bpe = self._emit_conv_drc_fma(pid, n_el, conv.drc)
             out_n, out_o = _stamp_elem_tags(drc_pid, n_el, drc_out_bpe)
         else:
             out_n, out_o = _stamp_elem_tags(pid, out_lc * out_w * out_ch, out_bpe)
@@ -1410,9 +1866,18 @@ class AX620AMergedOnnxCompiler:
             spec = neu_to_in_spec.get(neu_name)
             gname = spec.logical_name if spec is not None else neu_name
             is_f32 = spec is not None and spec.dtype == "float32" and spec.bit == 32
+            is_u16 = spec is not None and spec.bit == 16
             if is_f32:
                 bpe = 4
                 n_elems = nbytes // 4
+                shape = (
+                    tuple(spec.neu_shape)
+                    if (spec and spec.neu_shape and int(np.prod(spec.neu_shape)) == n_elems)
+                    else (n_elems,)
+                )
+            elif is_u16:
+                bpe = 2
+                n_elems = nbytes // 2
                 shape = (
                     tuple(spec.neu_shape)
                     if (spec and spec.neu_shape and int(np.prod(spec.neu_shape)) == n_elems)
@@ -1472,7 +1937,11 @@ class AX620AMergedOnnxCompiler:
                         else (np.empty(0, np.int32), np.empty(0, np.int32))
                     )
                     if has_sips:
-                        tn, to = self._run_dma_subips_tags(tn, to, uvn, uvo, ld.dma_stream)
+                        tn, to = self._run_dma_subips_tags(
+                            tn, to, uvn, uvo, ld.dma_stream,
+                            from_detail=ld.from_ddr if ld.HasField("from_ddr") else None,
+                            to_detail=ld.to_ocm if ld.HasField("to_ocm") else None,
+                        )
                     _tag_write_detail(self.ocm_nid, self.ocm_off, ld.to_ocm, tn, to)
             elif w == "fetch":
                 f = c.fetch
@@ -1501,7 +1970,11 @@ class AX620AMergedOnnxCompiler:
                     else (np.empty(0, np.int32), np.empty(0, np.int32))
                 )
                 if has_sips:
-                    tn, to = self._run_dma_subips_tags(tn, to, uvn, uvo, mv.dma_stream)
+                    tn, to = self._run_dma_subips_tags(
+                        tn, to, uvn, uvo, mv.dma_stream,
+                        from_detail=mv.from_ocm if mv.HasField("from_ocm") else None,
+                        to_detail=mv.to_ocm if mv.HasField("to_ocm") else None,
+                    )
                 _tag_write_detail(self.ocm_nid, self.ocm_off, mv.to_ocm, tn, to)
             elif w == "st":
                 st = c.st
@@ -1517,7 +1990,11 @@ class AX620AMergedOnnxCompiler:
                     else (np.empty(0, np.int32), np.empty(0, np.int32))
                 )
                 if has_sips:
-                    tn, to = self._run_dma_subips_tags(tn, to, uvn, uvo, st.dma_stream)
+                    tn, to = self._run_dma_subips_tags(
+                        tn, to, uvn, uvo, st.dma_stream,
+                        from_detail=st.from_ocm if st.HasField("from_ocm") else None,
+                        to_detail=st.to_ddr if st.HasField("to_ddr") else None,
+                    )
                 _tag_write_detail(self.ddr_nid, self.ddr_off, st.to_ddr, tn, to)
             elif w in ("sync", "debug", None):
                 pass
@@ -1529,8 +2006,9 @@ class AX620AMergedOnnxCompiler:
             spec = neu_to_out_spec.get(neu_name)
             gname = spec.logical_name if spec is not None else neu_name
             is_u8 = spec is not None and spec.bit == 8
-            bpe = 1 if is_u8 else 4
-            out_dt = np.uint8 if is_u8 else np.float32
+            is_u16 = spec is not None and spec.bit == 16
+            bpe = 1 if is_u8 else (2 if is_u16 else 4)
+            out_dt = np.uint8 if is_u8 else (np.uint16 if is_u16 else np.float32)
             n_elems = nbytes // bpe
             shape = [n_elems]
             if spec:
@@ -1547,6 +2025,7 @@ class AX620AMergedOnnxCompiler:
                     is_u8=is_u8,
                     nids=en.reshape(shape),
                     offs=eo.reshape(shape),
+                    out_bpe=bpe,
                 )
             )
 
@@ -1709,7 +2188,7 @@ class AX620AMergedOnnxCompiler:
         groups: Dict[Tuple[Any, ...], List[int]] = collections.defaultdict(list)
         for pid, op in self.ops.items():
             if isinstance(op, IRYuvCcm):
-                key = (op.y_n.shape[1], op.fmt_42x, op.M.tobytes(), op.O.tobytes())
+                key = (op.y_n.shape[1], op.fmt_42x, op.shift, op.bit, op.M.tobytes(), op.O.tobytes())
                 groups[key].append(pid)
 
         remap_specs: Dict[int, Tuple[int, Callable[[np.ndarray], np.ndarray]]] = {}
@@ -1730,7 +2209,7 @@ class AX620AMergedOnnxCompiler:
                     pid=leader.pid,
                     op_type="yuv_ccm",
                     out_shape=(h_tot, w, 4),
-                    out_bpe=1,
+                    out_bpe=leader.out_bpe,
                     y_n=np.concatenate([o.y_n for o in ops_g], axis=0),
                     y_o=np.concatenate([o.y_o for o in ops_g], axis=0),
                     uv_n=np.concatenate([o.uv_n for o in ops_g], axis=0),
@@ -1738,6 +2217,8 @@ class AX620AMergedOnnxCompiler:
                     fmt_42x=leader.fmt_42x,
                     M=leader.M,
                     O=leader.O,
+                    shift=leader.shift,
+                    bit=leader.bit,
                 )
                 self.ops[leader.pid] = new_op
                 base = 0
@@ -1771,11 +2252,11 @@ class AX620AMergedOnnxCompiler:
             if op.stats_cfg is None:
                 active_mask = tuple(c is not None for c in op.ch_inputs)
                 offs_sig = tuple(c[2] if c is not None else () for c in op.ch_inputs)
-                key = (active_mask, offs_sig, op.wiring, op.idrc_cfg, op.out_mode, op.period)
+                key = (active_mask, offs_sig, op.ch_in_modes, op.ftz, op.wiring, op.idrc_cfg, op.out_mode, op.period)
                 pw_groups[key].append(pid)
             else:
                 gl, _, do_abs, method, scale, pix_rep = op.stats_cfg
-                key = (gl, do_abs, method, scale, pix_rep, op.out_mode)
+                key = (gl, do_abs, method, scale, pix_rep, op.ch_in_modes[3], op.ftz, op.out_mode)
                 st_groups[key].append(pid)
 
         remap_specs: Dict[int, Tuple[int, Callable[[np.ndarray], np.ndarray]]] = {}
@@ -1828,10 +2309,12 @@ class AX620AMergedOnnxCompiler:
                         out_shape=(tot_len,),
                         out_bpe=leader.out_bpe,
                         ch_inputs=new_chs,
+                        ch_in_modes=leader.ch_in_modes,
                         wiring=leader.wiring,
                         stats_cfg=None,
                         idrc_cfg=leader.idrc_cfg,
                         out_mode=leader.out_mode,
+                        ftz=leader.ftz,
                         mergeable=True,
                         period=leader.period,
                     )
@@ -1866,10 +2349,12 @@ class AX620AMergedOnnxCompiler:
                     out_shape=(tot_len,),
                     out_bpe=leader.out_bpe,
                     ch_inputs=[None, None, None, (ns, os, ())],
+                    ch_in_modes=leader.ch_in_modes,
                     wiring=leader.wiring,
                     stats_cfg=(gl, tot_times, do_abs, method, scale, pix_rep),
                     idrc_cfg=None,
                     out_mode=leader.out_mode,
+                    ftz=leader.ftz,
                     mergeable=True,
                     period=1,
                 )
@@ -2164,6 +2649,7 @@ class AX620AMergedOnnxCompiler:
                 key = (
                     op.w_hash, N, W, C, op.group, op.sh, op.sw, op.pl, op.pr,
                     op.pv_raw, op.if_bit, op.pm, op.out_bit, op.lp, op.pp, op.is_1x1,
+                    op.oftr_signed, op.ftr_offset0,
                 )
                 conv_groups[key].append(pid)
 
@@ -2350,6 +2836,7 @@ class AX620AMergedOnnxCompiler:
                     lp=leader.lp, pp=leader.pp,
                     is_1x1=leader.is_1x1, is_fc33=leader.is_fc33,
                     pre_pool_oh=pre_oh_tot, pre_pool_ow=leader.pre_pool_ow,
+                    oftr_signed=leader.oftr_signed, ftr_offset0=leader.ftr_offset0,
                 )
                 row_stride = out_w * out_ch
                 h_base = 0
@@ -2482,6 +2969,7 @@ class AX620AMergedOnnxCompiler:
                 key = (
                     op.w_hash, N, H, C, op.group, op.sh, op.sw, op.pt, op.pb,
                     op.pv_raw, op.if_bit, op.pm, op.out_bit, op.lp, op.pp, op.is_1x1,
+                    op.oftr_signed, op.ftr_offset0,
                 )
                 conv_groups[key].append(pid)
 
@@ -2591,6 +3079,7 @@ class AX620AMergedOnnxCompiler:
                     pv_raw=leader.pv_raw, if_bit=leader.if_bit, pm=leader.pm, out_bit=leader.out_bit,
                     lp=leader.lp, pp=leader.pp, is_1x1=leader.is_1x1, is_fc33=leader.is_fc33,
                     pre_pool_oh=leader.pre_pool_oh, pre_pool_ow=pre_ow_tot,
+                    oftr_signed=leader.oftr_signed, ftr_offset0=leader.ftr_offset0,
                 )
                 w_base = 0
                 for p in chain_pids:
@@ -2658,6 +3147,7 @@ class AX620AMergedOnnxCompiler:
                 key = (
                     op.x_n.shape, ih, op.sh, op.sw, op.pt, op.pb, op.pl, op.pr,
                     op.pv_raw, op.if_bit, op.pm, op.out_bit, op.lp, op.pp, op.is_1x1, op.is_fc33,
+                    op.oftr_signed, op.ftr_offset0,
                 )
                 groups[key].append(pid)
 
@@ -2705,6 +3195,7 @@ class AX620AMergedOnnxCompiler:
                     pv_raw=leader.pv_raw, if_bit=leader.if_bit, pm=leader.pm, out_bit=leader.out_bit,
                     lp=leader.lp, pp=leader.pp, is_1x1=leader.is_1x1, is_fc33=leader.is_fc33,
                     pre_pool_oh=leader.pre_pool_oh, pre_pool_ow=leader.pre_pool_ow,
+                    oftr_signed=leader.oftr_signed, ftr_offset0=leader.ftr_offset0,
                 )
                 new_op.recompute_w_hash()
                 self.ops[leader.pid] = new_op
@@ -2761,6 +3252,7 @@ class AX620AMergedOnnxCompiler:
                     N, H, W, cg, ocg, op.w_c.shape[2], op.w_c.shape[3],
                     op.sh, op.sw, op.pt, op.pb, op.pl, op.pr, op.pv_raw,
                     op.if_bit, op.pm, op.out_bit, op.lp, op.pp, op.is_1x1,
+                    op.oftr_signed, op.ftr_offset0,
                 )
                 conv_groups[key].append(pid)
 
@@ -2833,6 +3325,7 @@ class AX620AMergedOnnxCompiler:
                     pv_raw=leader.pv_raw, if_bit=leader.if_bit, pm=leader.pm, out_bit=leader.out_bit,
                     lp=leader.lp, pp=leader.pp, is_1x1=leader.is_1x1, is_fc33=leader.is_fc33,
                     pre_pool_oh=leader.pre_pool_oh, pre_pool_ow=leader.pre_pool_ow,
+                    oftr_signed=leader.oftr_signed, ftr_offset0=leader.ftr_offset0,
                 )
                 new_op.recompute_w_hash()
                 self.ops[leader.pid] = new_op
@@ -2954,6 +3447,7 @@ class AX620AMergedOnnxCompiler:
                 key = (
                     op.w_hash, H, W, C, op.group, op.sh, op.sw, op.pt, op.pb, op.pl, op.pr,
                     op.pv_raw, op.if_bit, op.pm, op.out_bit, op.lp, op.pp, op.is_1x1,
+                    op.oftr_signed, op.ftr_offset0,
                 )
                 n_groups[key].append(pid)
 
@@ -2981,6 +3475,7 @@ class AX620AMergedOnnxCompiler:
                     pv_raw=leader.pv_raw, if_bit=leader.if_bit, pm=leader.pm, out_bit=leader.out_bit,
                     lp=leader.lp, pp=leader.pp, is_1x1=leader.is_1x1, is_fc33=leader.is_fc33,
                     pre_pool_oh=leader.pre_pool_oh, pre_pool_ow=leader.pre_pool_ow,
+                    oftr_signed=leader.oftr_signed, ftr_offset0=leader.ftr_offset0,
                 )
                 base = 0
                 for o in ops_g:
@@ -3029,7 +3524,10 @@ class AX620AMergedOnnxCompiler:
         for pid, op in self.ops.items():
             if isinstance(op, IRConv) and op.is_fc33:
                 _, _, W, C = op.x_n.shape
-                key = (op.w_hash, W, C, op.group, op.if_bit, op.pm, op.out_bit, op.lp, op.pp)
+                key = (
+                    op.w_hash, W, C, op.group, op.if_bit, op.pm, op.out_bit, op.lp, op.pp,
+                    op.oftr_signed, op.ftr_offset0,
+                )
                 fc_groups[key].append(pid)
 
         for _, pids in fc_groups.items():
@@ -3058,6 +3556,7 @@ class AX620AMergedOnnxCompiler:
                     pv_raw=leader.pv_raw, if_bit=leader.if_bit, pm=leader.pm, out_bit=leader.out_bit,
                     lp=leader.lp, pp=leader.pp, is_1x1=False, is_fc33=True,
                     pre_pool_oh=tot_lc, pre_pool_ow=1,
+                    oftr_signed=leader.oftr_signed, ftr_offset0=leader.ftr_offset0,
                 )
                 base = 0
                 for o in ops_g:
@@ -3075,7 +3574,10 @@ class AX620AMergedOnnxCompiler:
                 continue
             if isinstance(op, IRConv) and op.is_1x1 and op.lp == 1 and op.pp == 1:
                 _, _, W, C = op.x_n.shape
-                key = (op.w_hash, W, C, op.group, op.if_bit, op.pm, op.out_bit)
+                key = (
+                    op.w_hash, W, C, op.group, op.if_bit, op.pm, op.out_bit,
+                    op.oftr_signed, op.ftr_offset0,
+                )
                 c1_groups[key].append(pid)
 
         for _, pids in c1_groups.items():
@@ -3102,6 +3604,7 @@ class AX620AMergedOnnxCompiler:
                     pv_raw=leader.pv_raw, if_bit=leader.if_bit, pm=leader.pm, out_bit=leader.out_bit,
                     lp=1, pp=1, is_1x1=True, is_fc33=False,
                     pre_pool_oh=h_tot, pre_pool_ow=out_w,
+                    oftr_signed=leader.oftr_signed, ftr_offset0=leader.ftr_offset0,
                 )
                 base = 0
                 for o in ops_g:
@@ -3827,15 +4330,16 @@ class AX620AMergedOnnxCompiler:
         return out if S == (n_el,) else self._emit_reshape(out, S)
 
     def _get_idrc_lut65536(self, idrc_cfg: Tuple[int, bool, bool, int, bytes, bytes, bytes]) -> str:
-        _, _, out_sign, lut_type, starts_b, steps_b, lut_b = idrc_cfg
-        key = (lut_type, out_sign, starts_b, steps_b, lut_b)
+        _, in_sign, out_sign, lut_type, starts_b, steps_b, lut_b = idrc_cfg
+        key = (lut_type, in_sign, out_sign, starts_b, steps_b, lut_b)
         cached = self._idrc_cache.get(key)
         if cached is not None:
             return cached
         starts = np.frombuffer(starts_b, dtype=np.int64)
         steps = np.frombuffer(steps_b, dtype=np.int64)
         lut = np.frombuffer(lut_b, dtype=np.int64)
-        x_u16 = np.arange(65536, dtype=np.int64)
+        x_raw = np.arange(65536, dtype=np.int64)
+        x_u16 = (x_raw ^ 0x8000) if (lut_type in (4, 5) and in_sign) else x_raw
         piece = np.searchsorted(starts, x_u16, side="right") - 1
         below_min = piece < 0
         piece = np.clip(piece, 0, 15)
@@ -3849,7 +4353,12 @@ class AX620AMergedOnnxCompiler:
         y_interp = (lut[idx] * (65536 - frac) + lut[idx + 1] * frac + 0x8000) >> 16
         y_overflow = lut[16 * piece + 16]
         y_u16 = np.where(sub > 15, y_overflow, y_interp)
-        if out_sign:
+        if lut_type in (4, 5):
+            if out_sign:
+                y_u16 = y_u16 ^ 0x8000
+            mask = 0xFFFF if lut_type == 4 else 0xFF
+            tbl = (y_u16 & mask).astype(np.float32)
+        elif out_sign:
             tbl = (y_u16 ^ 0x8000).astype(np.uint16).view(np.int16).astype(np.float32)
         else:
             tbl = y_u16.astype(np.uint16).astype(np.float32)
@@ -3868,7 +4377,8 @@ class AX620AMergedOnnxCompiler:
             if len(shape) > 1:
                 self._reshaped_cache[(op.pid, op.out_shape)] = op.gname
         else:
-            self.graph_inputs.append(helper.make_tensor_value_info(op.gname, TensorProto.UINT8, shape))
+            in_tp = TensorProto.UINT16 if op.out_bpe == 2 else TensorProto.UINT8
+            self.graph_inputs.append(helper.make_tensor_value_info(op.gname, in_tp, shape))
             casted = self._uid("in_f32")
             self.nodes.append(helper.make_node("Cast", [op.gname], [casted], to=TensorProto.FLOAT))
             flat = casted if len(shape) == 1 else self._emit_reshape(casted, [n_elems])
@@ -3900,20 +4410,44 @@ class AX620AMergedOnnxCompiler:
         self.nodes.append(helper.make_node("Transpose", [yuv3], [yuv_nhwc], perm=[0, 2, 3, 1]))
         yuv_2d = self._emit_reshape(yuv_nhwc, [h * w, 3])
 
-        m_name = self._add_init_dedup("ccm_M", op.M.T)
-        o_name = self._add_init_dedup("ccm_O", (op.O + 2048.0).astype(np.float32))
-        mm = self._uid("ccm_mm")
-        self.nodes.append(helper.make_node("MatMul", [yuv_2d, m_name], [mm]))
-        add_o = self._uid("ccm_add")
-        self.nodes.append(helper.make_node("Add", [mm, o_name], [add_o]))
-        div_4096 = self._uid("ccm_div")
-        self.nodes.append(helper.make_node("Mul", [add_o, self._const_f32_scalar(1.0 / 4096.0)], [div_4096]))
-        flr = self._uid("ccm_flr")
-        self.nodes.append(helper.make_node("Floor", [div_4096], [flr]))
-        clp = self._uid("ccm_clip")
-        self.nodes.append(
-            helper.make_node("Clip", [flr, self._const_f32_scalar(0.0), self._const_f32_scalar(255.0)], [clp])
-        )
+        if op.bit == 16 or op.shift != 12:
+            qmax_i = (1 << op.bit) - 1
+            half_i = 1 << (op.shift - 1)
+            denom_i = 1 << op.shift
+            yuv_i64 = self._uid("ccm_i64")
+            self.nodes.append(helper.make_node("Cast", [yuv_2d], [yuv_i64], to=TensorProto.INT64))
+            yuv_3d = self._emit_reshape(yuv_i64, [h * w, 3, 1])
+            m_i64 = self._add_init_dedup("ccm_Mi64", np.rint(op.M).astype(np.int64).T.reshape(1, 3, 4))
+            prod = self._uid("ccm_prod")
+            self.nodes.append(helper.make_node("Mul", [yuv_3d, m_i64], [prod]))
+            red = self._uid("ccm_sum")
+            self.nodes.append(helper.make_node("ReduceSum", [prod, self._const_i64([1])], [red], keepdims=0))
+            o_i64 = self._add_init_dedup("ccm_Oi64", (np.rint(op.O).astype(np.int64) + half_i).reshape(1, 4))
+            acc = self._uid("ccm_acc")
+            self.nodes.append(helper.make_node("Add", [red, o_i64], [acc]))
+            pos = self._uid("ccm_pos")
+            self.nodes.append(helper.make_node("Max", [acc, self._const_i64_scalar(0)], [pos]))
+            sh = self._uid("ccm_sh")
+            self.nodes.append(helper.make_node("Div", [pos, self._const_i64_scalar(denom_i)], [sh]))
+            cl = self._uid("ccm_cl")
+            self.nodes.append(helper.make_node("Min", [sh, self._const_i64_scalar(qmax_i)], [cl]))
+            clp = self._uid("ccm_f32")
+            self.nodes.append(helper.make_node("Cast", [cl], [clp], to=TensorProto.FLOAT))
+        else:
+            m_name = self._add_init_dedup("ccm_M", op.M.T)
+            o_name = self._add_init_dedup("ccm_O", (op.O + 2048.0).astype(np.float32))
+            mm = self._uid("ccm_mm")
+            self.nodes.append(helper.make_node("MatMul", [yuv_2d, m_name], [mm]))
+            add_o = self._uid("ccm_add")
+            self.nodes.append(helper.make_node("Add", [mm, o_name], [add_o]))
+            div_4096 = self._uid("ccm_div")
+            self.nodes.append(helper.make_node("Mul", [add_o, self._const_f32_scalar(1.0 / 4096.0)], [div_4096]))
+            flr = self._uid("ccm_flr")
+            self.nodes.append(helper.make_node("Floor", [div_4096], [flr]))
+            clp = self._uid("ccm_clip")
+            self.nodes.append(
+                helper.make_node("Clip", [flr, self._const_f32_scalar(0.0), self._const_f32_scalar(255.0)], [clp])
+            )
         flat = self._emit_reshape(clp, [h * w * 4])
         self._emitted_flat[op.pid] = (flat, h * w * 4, op.out_shape)
 
@@ -3977,13 +4511,38 @@ class AX620AMergedOnnxCompiler:
             self.nodes.append(
                 helper.make_node("ConvInteger", [conv_in, w_name, zp0, zp128], [acc_i32], pads=conv_pads, **conv_attrs)
             )
-            acc2 = self._uid("iacc2")
-            self.nodes.append(helper.make_node("Mul", [acc_i32, self._const_i32_scalar(2)], [acc2]))
-            off_name = self._add_init_dedup("ioff", (-255 * sum_wc).astype(np.int32).reshape(1, out_ch, 1, 1))
-            acc_half = self._uid("iacch")
-            self.nodes.append(helper.make_node("Add", [acc2, off_name], [acc_half]))
-            acc_f32 = self._uid("iaccf")
-            self.nodes.append(helper.make_node("Cast", [acc_half], [acc_f32], to=TensorProto.FLOAT))
+            if op.ftr_offset0:
+                w_ones_name = self._add_init_dedup("Wones", np.full(w_u8.shape, 129, dtype=np.uint8))
+                accx_i32 = self._uid("iconvx")
+                self.nodes.append(
+                    helper.make_node("ConvInteger", [conv_in, w_ones_name, zp0, zp128], [accx_i32], pads=conv_pads, **conv_attrs)
+                )
+                acc64 = self._uid("ia64")
+                accx64 = self._uid("iax64")
+                self.nodes.append(helper.make_node("Cast", [acc_i32], [acc64], to=TensorProto.INT64))
+                self.nodes.append(helper.make_node("Cast", [accx_i32], [accx64], to=TensorProto.INT64))
+                a4 = self._uid("ia4")
+                ax2 = self._uid("iax2")
+                self.nodes.append(helper.make_node("Mul", [acc64, self._const_i64_scalar(4)], [a4]))
+                self.nodes.append(helper.make_node("Mul", [accx64, self._const_i64_scalar(2)], [ax2]))
+                s1 = self._uid("ias1")
+                self.nodes.append(helper.make_node("Add", [a4, ax2], [s1]))
+                k_tot = int(op.w_c.shape[1]) * k_shape[0] * k_shape[1]
+                off64_v = (-510 * sum_wc - 255 * k_tot).astype(np.int64).reshape(1, out_ch, 1, 1)
+                s2 = self._uid("ias2")
+                self.nodes.append(helper.make_node("Add", [s1, self._add_init_dedup("ioff0", off64_v)], [s2]))
+                acc_half = self._uid("iacch0")
+                self.nodes.append(helper.make_node("Div", [s2, self._const_i64_scalar(2)], [acc_half]))
+                acc_f32 = self._uid("iaccf")
+                self.nodes.append(helper.make_node("Cast", [acc_half], [acc_f32], to=TensorProto.FLOAT))
+            else:
+                acc2 = self._uid("iacc2")
+                self.nodes.append(helper.make_node("Mul", [acc_i32, self._const_i32_scalar(2)], [acc2]))
+                off_name = self._add_init_dedup("ioff", (-255 * sum_wc).astype(np.int32).reshape(1, out_ch, 1, 1))
+                acc_half = self._uid("iacch")
+                self.nodes.append(helper.make_node("Add", [acc2, off_name], [acc_half]))
+                acc_f32 = self._uid("iaccf")
+                self.nodes.append(helper.make_node("Cast", [acc_half], [acc_f32], to=TensorProto.FLOAT))
         else:
             # 16-bit input: exact byte split x = 256*hi_u8 + lo_u8 -> 2x ConvInteger -> INT64 combine
             x_nchw = self._uid("conv_in")
@@ -4030,13 +4589,46 @@ class AX620AMergedOnnxCompiler:
             self.nodes.append(helper.make_node("Mul", [hi64, self._const_i64_scalar(256)], [hi64_sh]))
             acc64 = self._uid("iacc64")
             self.nodes.append(helper.make_node("Add", [hi64_sh, lo64], [acc64]))
-            acc64_2 = self._uid("iacc64_2")
-            self.nodes.append(helper.make_node("Mul", [acc64, self._const_i64_scalar(2)], [acc64_2]))
-            off64_name = self._add_init_dedup("ioff64", (-65535 * sum_wc).astype(np.int64).reshape(1, out_ch, 1, 1))
-            acc_half64 = self._uid("iacch64")
-            self.nodes.append(helper.make_node("Add", [acc64_2, off64_name], [acc_half64]))
-            acc_f32 = self._uid("iaccf")
-            self.nodes.append(helper.make_node("Cast", [acc_half64], [acc_f32], to=TensorProto.FLOAT))
+            if op.ftr_offset0:
+                w_ones_name = self._add_init_dedup("Wones", np.full(w_u8.shape, 129, dtype=np.uint8))
+                ax_hi = self._uid("iconvx_h")
+                ax_lo = self._uid("iconvx_l")
+                self.nodes.append(
+                    helper.make_node("ConvInteger", [hi_u8, w_ones_name, zp0, zp128], [ax_hi], pads=conv_pads, **conv_attrs)
+                )
+                self.nodes.append(
+                    helper.make_node("ConvInteger", [lo_u8, w_ones_name, zp0, zp128], [ax_lo], pads=conv_pads, **conv_attrs)
+                )
+                axh64 = self._uid("axh64")
+                axl64 = self._uid("axl64")
+                self.nodes.append(helper.make_node("Cast", [ax_hi], [axh64], to=TensorProto.INT64))
+                self.nodes.append(helper.make_node("Cast", [ax_lo], [axl64], to=TensorProto.INT64))
+                axh_sh = self._uid("axh_sh")
+                self.nodes.append(helper.make_node("Mul", [axh64, self._const_i64_scalar(256)], [axh_sh]))
+                accx64 = self._uid("iaccx64")
+                self.nodes.append(helper.make_node("Add", [axh_sh, axl64], [accx64]))
+                a4 = self._uid("ia64_4")
+                ax2 = self._uid("iax64_2")
+                self.nodes.append(helper.make_node("Mul", [acc64, self._const_i64_scalar(4)], [a4]))
+                self.nodes.append(helper.make_node("Mul", [accx64, self._const_i64_scalar(2)], [ax2]))
+                s1 = self._uid("ias64_1")
+                self.nodes.append(helper.make_node("Add", [a4, ax2], [s1]))
+                k_tot = int(op.w_c.shape[1]) * k_shape[0] * k_shape[1]
+                off64_v = (-2 * 65535 * sum_wc - 65535 * k_tot).astype(np.int64).reshape(1, out_ch, 1, 1)
+                s2 = self._uid("ias64_2")
+                self.nodes.append(helper.make_node("Add", [s1, self._add_init_dedup("ioff64_0", off64_v)], [s2]))
+                acc_half64 = self._uid("iacch64_0")
+                self.nodes.append(helper.make_node("Div", [s2, self._const_i64_scalar(2)], [acc_half64]))
+                acc_f32 = self._uid("iaccf")
+                self.nodes.append(helper.make_node("Cast", [acc_half64], [acc_f32], to=TensorProto.FLOAT))
+            else:
+                acc64_2 = self._uid("iacc64_2")
+                self.nodes.append(helper.make_node("Mul", [acc64, self._const_i64_scalar(2)], [acc64_2]))
+                off64_name = self._add_init_dedup("ioff64", (-65535 * sum_wc).astype(np.int64).reshape(1, out_ch, 1, 1))
+                acc_half64 = self._uid("iacch64")
+                self.nodes.append(helper.make_node("Add", [acc64_2, off64_name], [acc_half64]))
+                acc_f32 = self._uid("iaccf")
+                self.nodes.append(helper.make_node("Cast", [acc_half64], [acc_f32], to=TensorProto.FLOAT))
 
         sc_name = self._add_init_dedup("K", op.scale.astype(np.float32).reshape(1, out_ch, 1, 1))
         bi_name = self._add_init_dedup("B", op.bias.astype(np.float32).reshape(1, out_ch, 1, 1))
@@ -4051,10 +4643,21 @@ class AX620AMergedOnnxCompiler:
             rnd = self._uid("rnd16")
             self.nodes.append(helper.make_node("Round", [y], [rnd]))
             clp = self._uid("clp16")
-            self.nodes.append(
-                helper.make_node("Clip", [rnd, self._const_f32_scalar(0.0), self._const_f32_scalar(65535.0)], [clp])
-            )
-            y = clp
+            if op.oftr_signed:
+                self.nodes.append(
+                    helper.make_node("Clip", [rnd, self._const_f32_scalar(-32768.0), self._const_f32_scalar(32767.0)], [clp])
+                )
+                is_neg = self._uid("i16_neg")
+                self.nodes.append(helper.make_node("Less", [clp, self._const_f32_scalar(0.0)], [is_neg]))
+                wrapped = self._uid("i16_wrap")
+                self.nodes.append(helper.make_node("Add", [clp, self._const_f32_scalar(65536.0)], [wrapped]))
+                y = self._uid("i16_u16")
+                self.nodes.append(helper.make_node("Where", [is_neg, wrapped, clp], [y]))
+            else:
+                self.nodes.append(
+                    helper.make_node("Clip", [rnd, self._const_f32_scalar(0.0), self._const_f32_scalar(65535.0)], [clp])
+                )
+                y = clp
         elif op.pm == 20:
             qmax = float((1 << op.out_bit) - 1)
             rnd = self._uid("rnd8")
@@ -4087,11 +4690,43 @@ class AX620AMergedOnnxCompiler:
                 continue
             cn, co, offs_tup = ch
             n_el = len(cn)
+            dm = op.ch_in_modes[idx]
             # Check if entire channel is a single scalar constant -> emit scalar directly (saves Expand)
-            if n_el > 1 and np.all(cn == -1) and np.all(co == co[0]) and len(offs_tup) == 0:
+            if n_el > 1 and dm != 0 and np.all(cn == -1) and np.all(co == co[0]) and len(offs_tup) == 0:
                 tname = self._const_f32_scalar(_i32_bits_to_f32(int(co[0])))
             else:
                 tname = self._assemble_nd(cn, co)
+                if dm == 2:
+                    ge = self._uid("fma_i8_ge")
+                    self.nodes.append(helper.make_node("GreaterOrEqual", [tname, self._const_f32_scalar(128.0)], [ge]))
+                    sub = self._uid("fma_i8_sub")
+                    self.nodes.append(helper.make_node("Sub", [tname, self._const_f32_scalar(256.0)], [sub]))
+                    dec = self._uid("fma_i8_dec")
+                    self.nodes.append(helper.make_node("Where", [ge, sub, tname], [dec]))
+                    tname = dec
+                elif dm == 4:
+                    ge = self._uid("fma_i16_ge")
+                    self.nodes.append(helper.make_node("GreaterOrEqual", [tname, self._const_f32_scalar(32768.0)], [ge]))
+                    sub = self._uid("fma_i16_sub")
+                    self.nodes.append(helper.make_node("Sub", [tname, self._const_f32_scalar(65536.0)], [sub]))
+                    dec = self._uid("fma_i16_dec")
+                    self.nodes.append(helper.make_node("Where", [ge, sub, tname], [dec]))
+                    tname = dec
+                elif dm == 0:
+                    sc = self._uid("fma_u4_sc")
+                    self.nodes.append(helper.make_node("Mul", [tname, self._const_f32_scalar(1.0 / 16.0)], [sc]))
+                    hi = self._uid("fma_u4_hi")
+                    self.nodes.append(helper.make_node("Floor", [sc], [hi]))
+                    hi16 = self._uid("fma_u4_hi16")
+                    self.nodes.append(helper.make_node("Mul", [hi, self._const_f32_scalar(16.0)], [hi16]))
+                    lo = self._uid("fma_u4_lo")
+                    self.nodes.append(helper.make_node("Sub", [tname, hi16], [lo]))
+                    hi2 = self._emit_reshape(hi, [n_el // 2, 2])
+                    lo2 = self._emit_reshape(lo, [n_el // 2, 2])
+                    odd_mask = self._add_init_dedup("u4_odd", np.array([False, True], dtype=np.bool_))
+                    sel = self._uid("fma_u4_sel")
+                    self.nodes.append(helper.make_node("Where", [odd_mask, hi2, lo2], [sel]))
+                    tname = self._emit_reshape(sel, [n_el])
                 if len(offs_tup) > 0:
                     offs_v = np.asarray(offs_tup, dtype=np.float32)
                     off_full = offs_v[(np.arange(n_el) & 7) % len(offs_v)]
@@ -4208,14 +4843,15 @@ class AX620AMergedOnnxCompiler:
                 assert op.idrc_cfg is not None
                 rin, cin = wiring[8]
                 xin, n = eval_right(rin, cin)
-                exp_off, in_sign, _, _, _, _, _ = op.idrc_cfg
+                exp_off, in_sign, _, lut_type, _, _, _ = op.idrc_cfg
                 lut_name = self._get_idrc_lut65536(op.idrc_cfg)
                 scale_v = math.ldexp(1.0, exp_off)
                 x_sc = self._uid("idrc_sc")
                 self.nodes.append(helper.make_node("Mul", [xin, self._const_f32_scalar(scale_v)], [x_sc]))
                 x_rnd = self._uid("idrc_rnd")
                 self.nodes.append(helper.make_node("Round", [x_sc], [x_rnd]))
-                if in_sign:
+                eff_in_sign = False if lut_type in (4, 5) else in_sign
+                if eff_in_sign:
                     x_clp = self._uid("idrc_clp")
                     self.nodes.append(
                         helper.make_node(
@@ -4274,6 +4910,20 @@ class AX620AMergedOnnxCompiler:
                 helper.make_node("Clip", [rnd, self._const_f32_scalar(0.0), self._const_f32_scalar(255.0)], [clp])
             )
             y_name = clp
+        elif op.out_mode == 2:
+            rnd = self._uid("fma_rnd")
+            self.nodes.append(helper.make_node("Round", [y_name], [rnd]))
+            clp = self._uid("fma_clp")
+            self.nodes.append(
+                helper.make_node("Clip", [rnd, self._const_f32_scalar(-128.0), self._const_f32_scalar(127.0)], [clp])
+            )
+            is_neg = self._uid("fma_i8_neg")
+            self.nodes.append(helper.make_node("Less", [clp, self._const_f32_scalar(0.0)], [is_neg]))
+            wr = self._uid("fma_i8_wrap")
+            self.nodes.append(helper.make_node("Add", [clp, self._const_f32_scalar(256.0)], [wr]))
+            y_u8 = self._uid("fma_i8_u8")
+            self.nodes.append(helper.make_node("Where", [is_neg, wr, clp], [y_u8]))
+            y_name = y_u8
         elif op.out_mode == 3:
             rnd = self._uid("fma_rnd")
             self.nodes.append(helper.make_node("Round", [y_name], [rnd]))
@@ -4282,6 +4932,20 @@ class AX620AMergedOnnxCompiler:
                 helper.make_node("Clip", [rnd, self._const_f32_scalar(0.0), self._const_f32_scalar(65535.0)], [clp])
             )
             y_name = clp
+        elif op.out_mode == 4:
+            rnd = self._uid("fma_rnd")
+            self.nodes.append(helper.make_node("Round", [y_name], [rnd]))
+            clp = self._uid("fma_clp")
+            self.nodes.append(
+                helper.make_node("Clip", [rnd, self._const_f32_scalar(-32768.0), self._const_f32_scalar(32767.0)], [clp])
+            )
+            is_neg = self._uid("fma_i16_neg")
+            self.nodes.append(helper.make_node("Less", [clp, self._const_f32_scalar(0.0)], [is_neg]))
+            wr = self._uid("fma_i16_wrap")
+            self.nodes.append(helper.make_node("Add", [clp, self._const_f32_scalar(65536.0)], [wr]))
+            y_u16 = self._uid("fma_i16_u16")
+            self.nodes.append(helper.make_node("Where", [is_neg, wr, clp], [y_u16]))
+            y_name = y_u16
         elif op.out_mode == 5:
             pass
         else:
@@ -4320,8 +4984,8 @@ class AX620AMergedOnnxCompiler:
             self.nodes.append(helper.make_node("Mod", [s1, self._const_i64_scalar(65536)], [s2]))
             x_3d = s2
 
-        pad_w = op.kw * ((op.in_w + op.kw - 1) // op.kw)
-        pad_h = op.kh * ((op.in_h + op.kh - 1) // op.kh)
+        pad_w = max(op.kw * ((op.in_w + op.kw - 1) // op.kw), op.out_w * op.kw)
+        pad_h = max(op.kh * ((op.in_h + op.kh - 1) // op.kh), op.out_h * op.kh)
         if pad_h != op.in_h or pad_w != op.in_w:
             x_pad = self._uid("ar_pad")
             self.nodes.append(
@@ -4581,6 +5245,9 @@ class AX620AMergedOnnxCompiler:
             if out.is_u8:
                 self.nodes.append(helper.make_node("Cast", [cur], [out.gname], to=TensorProto.UINT8))
                 self.graph_outputs.append(helper.make_tensor_value_info(out.gname, TensorProto.UINT8, out.shape))
+            elif out.out_bpe == 2:
+                self.nodes.append(helper.make_node("Cast", [cur], [out.gname], to=TensorProto.UINT16))
+                self.graph_outputs.append(helper.make_tensor_value_info(out.gname, TensorProto.UINT16, out.shape))
             else:
                 self.nodes.append(helper.make_node("Identity", [cur], [out.gname]))
                 self.graph_outputs.append(helper.make_tensor_value_info(out.gname, TensorProto.FLOAT, out.shape))
@@ -4649,11 +5316,13 @@ def verify_onnx_vs_native(
                     break
         if inputs_raw is not None and (gname in inputs_raw or neu_op in inputs_raw):
             arr = inputs_raw.get(gname, inputs_raw.get(neu_op))
-            dt = np.float32 if inp_info.type == "tensor(float)" else np.uint8
+            dt = np.float32 if inp_info.type == "tensor(float)" else (np.uint16 if inp_info.type == "tensor(uint16)" else np.uint8)
             arr = np.frombuffer(np.ascontiguousarray(arr).tobytes(), dtype=dt).reshape(shape)
         else:
             if inp_info.type == "tensor(float)":
                 arr = rng.uniform(-1.0, 1.0, size=shape).astype(np.float32)
+            elif inp_info.type == "tensor(uint16)":
+                arr = rng.integers(0, 65536, size=shape, dtype=np.uint16)
             else:
                 arr = rng.integers(0, 256, size=shape, dtype=np.uint8)
         ort_in[gname] = arr
@@ -4680,12 +5349,13 @@ def verify_onnx_vs_native(
         gname = out_info.name
         neu_op = gname
         is_u8 = out_info.type == "tensor(uint8)"
+        is_u16 = out_info.type == "tensor(uint16)"
         if meta:
             for t in meta.outputs:
                 if t.logical_name == gname:
                     neu_op = t.neu_op
                     break
-        dt = np.uint8 if is_u8 else np.float32
+        dt = np.uint8 if is_u8 else (np.uint16 if is_u16 else np.float32)
         n_arr = np.frombuffer(nat_out[neu_op], dtype=dt).reshape(o_arr.shape).astype(np.float64)
         o64 = o_arr.astype(np.float64)
         mad = float(np.max(np.abs(n_arr - o64)))

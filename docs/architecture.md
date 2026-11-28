@@ -19,9 +19,10 @@ or lifted FP32), or a compiled `.axir` execution plan on CPU/Metal backends.
 
 `AX620ANativeSession` executes `PulsarModel.cmds.cmds` directly against flat
 DDR and OCM byte arrays (`LD`, `FETCH`, `CONV`, `MV`, `ST`, and DMA SubIPs
-`yuv_format`, `ccm`, `padding`, `byte_crop`, `pack`, `unpack`, `fma`,
-`area_resize`, `bilinear_resize`, `affine`). It serves as the reference oracle
-for compiler and backend parity tests.
+`yuv_format`, `ccm`, `padding`, `byte_crop`, `pack`, `bgr_pack`, `unpack`,
+`bgr_unpack`, `extract`, `transpose`, `fma`, `resize`, `area_resize`,
+`bilinear_resize`, `affine`). It serves as the reference oracle for compiler
+and backend parity tests.
 
 ## Tile-Merging IR & ONNX Compilers (`ir_compiler.py`, `onnx_nchw_opt.py`, `onnx_clean_fp32.py`)
 
@@ -32,9 +33,13 @@ DDR-stitched halo tiles, output-channel splits, and depthwise slices).
 - Provenance trace (`ir_compiler.py`, Phase 1): walks the command stream once,
   evaluating static parameter loads and tracking each OCM/DDR byte as either
   `(producer_op, elem_idx)` or a literal constant bit pattern. Stride-aware
-  `continue_mode` line-buffer halos are resolved into explicit producer inputs,
-  and conv-fused 16-piece `ConvDrc` LUTs are lowered to mergeable `IRFma(IDRC)`
-  ops.
+  `continue_mode` line-buffer halos, `ConvInput.unpool` 2x2 zero-interleaving,
+  `ExtractSubIp`, and `TransposeSubIP` are resolved directly in tag space;
+  `ResizeSubIP` lowers to `AreaResize` and/or `BilinearResize`; `ConvCmd.yuv2bgr`
+  lowers to Q14 `IRYuvCcm`; signed/unsigned `ConvDrc`, integer `ConvCmd.add_input`
+  (`pm=24/25`, `plus_mode=0..3`), and `ConvCmd.fp32_add_mode` (modes 1..4 with
+  subnormal FTZ) lower to mergeable `IRFma` ops without introducing new `.axir`
+  opcodes.
 - Fixed-point tile merging (`ir_compiler.py`, Phase 2): iteratively merges
   adjacent `YUV_CCM`, `FMA`, `Pack`/`Unpack`/`Affine`/`AreaResize`/`BilinearResize`,
   `Conv`, and `MaxPool` tiles across H-strips, W-tiles, OC-splits, depthwise

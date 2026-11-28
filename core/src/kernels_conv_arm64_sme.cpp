@@ -32,8 +32,9 @@ inline void DrainZaTile16Rows(int row_count, bool has_hi_oc,
                               std::uint8_t* out_base, std::size_t row_stride_b,
                               float qmax) __arm_streaming __arm_inout("za") {
     const std::size_t hi_off_b =
-        (kQuantMode == kQuantModeU8) ? 16u
-                                     : ((kQuantMode == kQuantModeU16) ? 32u : 64u);
+        (kQuantMode == kQuantModeU8)
+            ? 16u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 32u : 64u);
     for (int row = 0; row < row_count; ++row) {
         std::uint8_t* dst = out_base + static_cast<std::size_t>(row) * row_stride_b;
         {
@@ -52,6 +53,11 @@ inline void DrainZaTile16Rows(int row_count, bool has_hi_oc,
                                    65535.0f);
                 svst1h_u32(pg0, reinterpret_cast<std::uint16_t*>(dst),
                            svcvt_u32_f32_x(pg0, yf));
+            } else if constexpr (kQuantMode == kQuantModeI16) {
+                yf = svmin_n_f32_x(pg0, svmax_n_f32_x(pg0, svrintn_f32_x(pg0, yf), -32768.0f),
+                                   32767.0f);
+                svst1h_s32(pg0, reinterpret_cast<std::int16_t*>(dst),
+                           svcvt_s32_f32_x(pg0, yf));
             } else {
                 svst1_f32(pg0, reinterpret_cast<float*>(dst), yf);
             }
@@ -72,6 +78,11 @@ inline void DrainZaTile16Rows(int row_count, bool has_hi_oc,
                                    65535.0f);
                 svst1h_u32(pg1, reinterpret_cast<std::uint16_t*>(dst + hi_off_b),
                            svcvt_u32_f32_x(pg1, yf));
+            } else if constexpr (kQuantMode == kQuantModeI16) {
+                yf = svmin_n_f32_x(pg1, svmax_n_f32_x(pg1, svrintn_f32_x(pg1, yf), -32768.0f),
+                                   32767.0f);
+                svst1h_s32(pg1, reinterpret_cast<std::int16_t*>(dst + hi_off_b),
+                           svcvt_s32_f32_x(pg1, yf));
             } else {
                 svst1_f32(pg1, reinterpret_cast<float*>(dst + hi_off_b), yf);
             }
@@ -91,8 +102,9 @@ inline void DrainZaTile16RowsU16(int row_count, bool has_hi_oc,
                                  std::size_t row_stride_b,
                                  float qmax) __arm_streaming __arm_inout("za") {
     const std::size_t hi_off_b =
-        (kQuantMode == kQuantModeU8) ? 16u
-                                     : ((kQuantMode == kQuantModeU16) ? 32u : 64u);
+        (kQuantMode == kQuantModeU8)
+            ? 16u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 32u : 64u);
     const svbool_t pg0_lo = svunpklo_b(pg0);
     const svbool_t pg0_hi = svunpkhi_b(pg0);
     const svbool_t pg1_lo = svunpklo_b(pg1);
@@ -121,6 +133,11 @@ inline void DrainZaTile16RowsU16(int row_count, bool has_hi_oc,
                                    65535.0f);
                 svst1h_u32(pg0, reinterpret_cast<std::uint16_t*>(dst),
                            svcvt_u32_f32_x(pg0, yf));
+            } else if constexpr (kQuantMode == kQuantModeI16) {
+                yf = svmin_n_f32_x(pg0, svmax_n_f32_x(pg0, svrintn_f32_x(pg0, yf), -32768.0f),
+                                   32767.0f);
+                svst1h_s32(pg0, reinterpret_cast<std::int16_t*>(dst),
+                           svcvt_s32_f32_x(pg0, yf));
             } else if constexpr (kQuantMode == kQuantModeF32) {
                 svst1_f32(pg0, reinterpret_cast<float*>(dst), yf);
             } else {
@@ -150,6 +167,11 @@ inline void DrainZaTile16RowsU16(int row_count, bool has_hi_oc,
                                    65535.0f);
                 svst1h_u32(pg1, reinterpret_cast<std::uint16_t*>(dst + hi_off_b),
                            svcvt_u32_f32_x(pg1, yf));
+            } else if constexpr (kQuantMode == kQuantModeI16) {
+                yf = svmin_n_f32_x(pg1, svmax_n_f32_x(pg1, svrintn_f32_x(pg1, yf), -32768.0f),
+                                   32767.0f);
+                svst1h_s32(pg1, reinterpret_cast<std::int16_t*>(dst + hi_off_b),
+                           svcvt_s32_f32_x(pg1, yf));
             } else if constexpr (kQuantMode == kQuantModeF32) {
                 svst1_f32(pg1, reinterpret_cast<float*>(dst + hi_off_b), yf);
             } else {
@@ -321,8 +343,9 @@ void SmeConv3x3StripU8Impl(int strip_rows, int pre_ow, int oc_g, int k4_c,
                            const float* bi_g, std::uint8_t* out_strip_g,
                            int out_ch_total, float qmax) {
     const std::size_t out_bpe =
-        (kQuantMode == kQuantModeU8) ? 1u
-                                     : ((kQuantMode == kQuantModeU16) ? 2u : 4u);
+        (kQuantMode == kQuantModeU8)
+            ? 1u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 2u : 4u);
     const std::size_t row_stride_b = static_cast<std::size_t>(out_ch_total) * out_bpe;
     const std::size_t out_line_b = static_cast<std::size_t>(pre_ow) * row_stride_b;
     const std::size_t panel_bytes = static_cast<std::size_t>(9 * k4_c) * 64u;
@@ -386,8 +409,9 @@ void SmeGemmPackedU8Impl(int row_count, int oc_g, int k4,
                          const float* bi_g, std::uint8_t* out_base,
                          int out_ch_total, float qmax) {
     const std::size_t out_bpe =
-        (kQuantMode == kQuantModeU8) ? 1u
-                                     : ((kQuantMode == kQuantModeU16) ? 2u : 4u);
+        (kQuantMode == kQuantModeU8)
+            ? 1u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 2u : 4u);
     const std::size_t row_stride_b = static_cast<std::size_t>(out_ch_total) * out_bpe;
     const std::size_t b_panel_bytes = static_cast<std::size_t>(k4) * 64u;
     const std::size_t a_block_bytes = static_cast<std::size_t>(k4) * 128u;
@@ -447,8 +471,9 @@ void SmeConv3x3RowU16Impl(int pre_ow, int oc_g, int k4_c, int width_stride,
                           int out_ch_total, float qmax) {
     const svbool_t ptrue32 = svptrue_b32();
     const std::size_t out_bpe =
-        (kQuantMode == kQuantModeU8) ? 1u
-                                     : ((kQuantMode == kQuantModeU16) ? 2u : 4u);
+        (kQuantMode == kQuantModeU8)
+            ? 1u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 2u : 4u);
     const std::size_t row_stride_b = static_cast<std::size_t>(out_ch_total) * out_bpe;
     const std::size_t panel_bytes = static_cast<std::size_t>(9 * k4_c) * 64u;
     const std::size_t w_stride_b = static_cast<std::size_t>(width_stride) * 4u;
@@ -532,8 +557,9 @@ void SmeGemmPackedU16Impl(int row_count, int oc_g, int k4,
                           int out_ch_total, float qmax) {
     const svbool_t ptrue32 = svptrue_b32();
     const std::size_t out_bpe =
-        (kQuantMode == kQuantModeU8) ? 1u
-                                     : ((kQuantMode == kQuantModeU16) ? 2u : 4u);
+        (kQuantMode == kQuantModeU8)
+            ? 1u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 2u : 4u);
     const std::size_t row_stride_b = static_cast<std::size_t>(out_ch_total) * out_bpe;
     const std::size_t b_panel_bytes = static_cast<std::size_t>(k4) * 64u;
     const std::size_t a_block_bytes = static_cast<std::size_t>(k4) * 128u;

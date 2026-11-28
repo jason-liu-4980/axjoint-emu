@@ -129,6 +129,16 @@ def match_idrc_lut(
     Returns dict with `kind`, `out_scale`, `max_knot_err`, `full_mae`, `full_max_err`.
     """
     exp_off, in_sign, out_sign, lut_type, starts_b, steps_b, lut_b = idrc_cfg
+    if lut_type in (4, 5):
+        return {
+            "kind": "lut_fallback",
+            "out_scale": 1.0,
+            "max_knot_err": float("inf"),
+            "full_mae": float("inf"),
+            "full_max_err": float("inf"),
+            "lut_type": lut_type,
+            "exp_off": exp_off,
+        }
     starts = np.frombuffer(starts_b, dtype=np.int64)
     steps = np.frombuffer(steps_b, dtype=np.int64)
     lut = np.frombuffer(lut_b, dtype=np.int64)
@@ -585,6 +595,8 @@ class AX620ACleanFp32OnnxCompiler:
                 continue
             if not (op.is_1x1 and op.group == 1 and op.lp == 1 and op.pp == 1):
                 continue
+            if op.ftr_offset0 or op.oftr_signed:
+                continue
             if op.pt or op.pb or op.pl or op.pr:
                 continue
             N, H, W, IC = op.x_n.shape
@@ -692,10 +704,16 @@ class AX620ACleanFp32OnnxCompiler:
         self.nodes.append(helper.make_node("Reshape", [inp, self._const_i64(shape)], [out]))
         return out
 
-    def _emit_activation(self, x: str, pm: int, out_bit: int) -> str:
+    def _emit_activation(self, x: str, pm: int, out_bit: int, oftr_signed: bool = False) -> str:
         if pm == 26:
             return x
         if pm == 23:
+            if oftr_signed:
+                out = self._uid("clip_i16")
+                self.nodes.append(
+                    helper.make_node("Clip", [x, self._const_f32_scalar(-32768.0), self._const_f32_scalar(32767.0)], [out])
+                )
+                return out
             if self.variant == "relu":
                 out = self._uid("relu")
                 self.nodes.append(helper.make_node("Relu", [x], [out]))
@@ -1466,7 +1484,8 @@ class AX620ACleanFp32OnnxCompiler:
             self.graph_inputs.append(helper.make_tensor_value_info(op.gname, TensorProto.FLOAT, shape))
             cur = op.gname
         else:
-            self.graph_inputs.append(helper.make_tensor_value_info(op.gname, TensorProto.UINT8, shape))
+            in_tp = TensorProto.UINT16 if op.out_bpe == 2 else TensorProto.UINT8
+            self.graph_inputs.append(helper.make_tensor_value_info(op.gname, in_tp, shape))
             cur = self._uid("in_f32")
             self.nodes.append(helper.make_node("Cast", [op.gname], [cur], to=TensorProto.FLOAT))
 
@@ -1501,9 +1520,10 @@ class AX620ACleanFp32OnnxCompiler:
         M_eff = op.M.astype(np.float64).copy()  # (4, 3)
         if op.fmt_42x == 1:
             M_eff = M_eff[:, [0, 2, 1]]
-        W_ccm = (M_eff / 4096.0).astype(np.float32).reshape(4, 3, 1, 1)
-        # Unbiased continuous FP32: hardware does floor((M*x + O + 2048)/4096) = round((M*x + O)/4096)
-        B_ccm = (op.O.astype(np.float64) / 4096.0).astype(np.float32)
+        denom = float(1 << op.shift)
+        qmax = float((1 << op.bit) - 1)
+        W_ccm = (M_eff / denom).astype(np.float32).reshape(4, 3, 1, 1)
+        B_ccm = (op.O.astype(np.float64) / denom).astype(np.float32)
 
         w_name = self._add_init_dedup("ccm_W", W_ccm)
         b_name = self._add_init_dedup("ccm_B", B_ccm)
@@ -1513,7 +1533,7 @@ class AX620ACleanFp32OnnxCompiler:
         )
         clp = self._uid("ccm_clip")
         self.nodes.append(
-            helper.make_node("Clip", [ccm_out, self._const_f32_scalar(0.0), self._const_f32_scalar(255.0)], [clp])
+            helper.make_node("Clip", [ccm_out, self._const_f32_scalar(0.0), self._const_f32_scalar(qmax)], [clp])
         )
         self._register_nchw_prod(op.pid, clp, (1, h, w, 4))
 
@@ -1543,9 +1563,15 @@ class AX620ACleanFp32OnnxCompiler:
         w_f64 = op.w_c.astype(np.float64)
         k_f64 = op.scale.astype(np.float64)
         b_f64 = op.bias.astype(np.float64)
-        sum_wc = w_f64.sum(axis=(1, 2, 3))
-        W_fp32 = (2.0 * w_f64 * k_f64[:, None, None, None]).astype(np.float32)
-        B_fp32 = (b_f64 - xb * sum_wc * k_f64).astype(np.float32)
+        if op.ftr_offset0:
+            w_eff = 2.0 * w_f64 + 1.0
+            sum_we = w_eff.sum(axis=(1, 2, 3))
+            W_fp32 = (w_eff * k_f64[:, None, None, None]).astype(np.float32)
+            B_fp32 = (b_f64 - 0.5 * xb * sum_we * k_f64).astype(np.float32)
+        else:
+            sum_wc = w_f64.sum(axis=(1, 2, 3))
+            W_fp32 = (2.0 * w_f64 * k_f64[:, None, None, None]).astype(np.float32)
+            B_fp32 = (b_f64 - xb * sum_wc * k_f64).astype(np.float32)
 
         w_name = self._add_init_dedup("W", W_fp32)
         b_name = self._add_init_dedup("B", B_fp32)
@@ -1576,7 +1602,7 @@ class AX620ACleanFp32OnnxCompiler:
 
             y = self._uid("conv")
             self.nodes.append(helper.make_node("Conv", [x_nchw, w_name, b_name], [y], **conv_attrs))
-        y = self._emit_activation(y, op.pm, op.out_bit)
+        y = self._emit_activation(y, op.pm, op.out_bit, oftr_signed=op.oftr_signed)
 
         if op.pm == 20 and (op.lp > 1 or op.pp > 1):
             mp = self._uid("maxpool")
@@ -1667,8 +1693,8 @@ class AX620ACleanFp32OnnxCompiler:
 
     def _emit_ir_avgpool(self, op: IRAvgPool) -> None:
         x_nchw = self._assemble_nchw_from_nhwc(op.x_n, op.x_o)  # (1, C, in_h, in_w)
-        pad_h = op.kh * ((op.in_h + op.kh - 1) // op.kh)
-        pad_w = op.kw * ((op.in_w + op.kw - 1) // op.kw)
+        pad_h = max(op.kh * ((op.in_h + op.kh - 1) // op.kh), op.out_h * op.kh)
+        pad_w = max(op.kw * ((op.in_w + op.kw - 1) // op.kw), op.out_w * op.kw)
         cur = x_nchw
         if pad_h != op.in_h or pad_w != op.in_w:
             p = self._uid("avg_pad")
@@ -1762,6 +1788,8 @@ class AX620ACleanFp32OnnxCompiler:
     def _try_emit_spatial_fma(self, op: IRFma) -> bool:
         """Promote pointwise `IRFma` (scale/shift/dequant/sigmoid) to 4D NCHW when aligned"""
         if op.stats_cfg is not None:
+            return False
+        if any(dm in (0, 2, 4) for dm in op.ch_in_modes) or op.out_mode in (2, 4):
             return False
         # Identify dynamic channels and check if they all match one 4D NCHW spatial shape (N, H, W, C)
         spatial_nhwc: Optional[Tuple[int, int, int, int]] = None
@@ -1898,14 +1926,15 @@ class AX620ACleanFp32OnnxCompiler:
         lut_info: Dict[str, Any],
         op_pid: int,
     ) -> str:
-        exp_off, in_sign, out_sign, _, starts_b, steps_b, lut_b = idrc_cfg
-        key = (out_sign, starts_b, steps_b, lut_b)
+        exp_off, in_sign, out_sign, lut_type, starts_b, steps_b, lut_b = idrc_cfg
+        key = (lut_type, in_sign, out_sign, starts_b, steps_b, lut_b)
         lut_name = self._idrc_cache.get(key)
         if lut_name is None:
             starts = np.frombuffer(starts_b, dtype=np.int64)
             steps = np.frombuffer(steps_b, dtype=np.int64)
             lut = np.frombuffer(lut_b, dtype=np.int64)
-            x_u16 = np.arange(65536, dtype=np.int64)
+            x_raw = np.arange(65536, dtype=np.int64)
+            x_u16 = (x_raw ^ 0x8000) if (lut_type in (4, 5) and in_sign) else x_raw
             piece = np.searchsorted(starts, x_u16, side="right") - 1
             below_min = piece < 0
             piece = np.clip(piece, 0, 15)
@@ -1917,7 +1946,12 @@ class AX620ACleanFp32OnnxCompiler:
             idx = 16 * piece + np.clip(sub, 0, 15)
             y_interp = (lut[idx] * (65536 - frac) + lut[idx + 1] * frac + 0x8000) >> 16
             y_u16 = np.where(sub > 15, lut[16 * piece + 16], y_interp)
-            if out_sign:
+            if lut_type in (4, 5):
+                if out_sign:
+                    y_u16 = y_u16 ^ 0x8000
+                mask = 0xFFFF if lut_type == 4 else 0xFF
+                tbl = (y_u16 & mask).astype(np.float32)
+            elif out_sign:
                 tbl = (y_u16 ^ 0x8000).astype(np.uint16).view(np.int16).astype(np.float32)
             else:
                 tbl = y_u16.astype(np.uint16).astype(np.float32)
@@ -1930,7 +1964,8 @@ class AX620ACleanFp32OnnxCompiler:
             self.nodes.append(helper.make_node("Mul", [xin, self._const_f32_scalar(scale_v)], [x_sc]))
         x_rnd = self._uid("idrc_rnd")
         self.nodes.append(helper.make_node("Round", [x_sc], [x_rnd]))
-        if in_sign:
+        eff_in_sign = False if lut_type in (4, 5) else in_sign
+        if eff_in_sign:
             x_clp = self._uid("idrc_clp")
             self.nodes.append(
                 helper.make_node("Clip", [x_rnd, self._const_f32_scalar(-32768.0), self._const_f32_scalar(32767.0)], [x_clp])
@@ -1990,10 +2025,42 @@ class AX620ACleanFp32OnnxCompiler:
                 continue
             cn, co, offs_tup = ch
             n_el = len(cn)
-            if n_el > 1 and np.all(cn == -1) and np.all(co == co[0]) and len(offs_tup) == 0:
+            dm = op.ch_in_modes[idx]
+            if n_el > 1 and dm != 0 and np.all(cn == -1) and np.all(co == co[0]) and len(offs_tup) == 0:
                 tname = self._const_f32_scalar(_i32_bits_to_f32(int(co[0])))
             else:
                 tname = self._assemble_from_ir(cn, co)
+                if dm == 2:
+                    ge = self._uid("fma_i8_ge")
+                    self.nodes.append(helper.make_node("GreaterOrEqual", [tname, self._const_f32_scalar(128.0)], [ge]))
+                    sub = self._uid("fma_i8_sub")
+                    self.nodes.append(helper.make_node("Sub", [tname, self._const_f32_scalar(256.0)], [sub]))
+                    dec = self._uid("fma_i8_dec")
+                    self.nodes.append(helper.make_node("Where", [ge, sub, tname], [dec]))
+                    tname = dec
+                elif dm == 4:
+                    ge = self._uid("fma_i16_ge")
+                    self.nodes.append(helper.make_node("GreaterOrEqual", [tname, self._const_f32_scalar(32768.0)], [ge]))
+                    sub = self._uid("fma_i16_sub")
+                    self.nodes.append(helper.make_node("Sub", [tname, self._const_f32_scalar(65536.0)], [sub]))
+                    dec = self._uid("fma_i16_dec")
+                    self.nodes.append(helper.make_node("Where", [ge, sub, tname], [dec]))
+                    tname = dec
+                elif dm == 0:
+                    sc = self._uid("fma_u4_sc")
+                    self.nodes.append(helper.make_node("Mul", [tname, self._const_f32_scalar(1.0 / 16.0)], [sc]))
+                    hi = self._uid("fma_u4_hi")
+                    self.nodes.append(helper.make_node("Floor", [sc], [hi]))
+                    hi16 = self._uid("fma_u4_hi16")
+                    self.nodes.append(helper.make_node("Mul", [hi, self._const_f32_scalar(16.0)], [hi16]))
+                    lo = self._uid("fma_u4_lo")
+                    self.nodes.append(helper.make_node("Sub", [tname, hi16], [lo]))
+                    hi2 = self._emit_reshape(hi, [n_el // 2, 2])
+                    lo2 = self._emit_reshape(lo, [n_el // 2, 2])
+                    odd_mask = self._add_init_dedup("u4_odd", np.array([False, True], dtype=np.bool_))
+                    sel = self._uid("fma_u4_sel")
+                    self.nodes.append(helper.make_node("Where", [odd_mask, hi2, lo2], [sel]))
+                    tname = self._emit_reshape(sel, [n_el])
                 if len(offs_tup) > 0:
                     offs_v = np.asarray(offs_tup, dtype=np.float32)
                     off_full = offs_v[(np.arange(n_el) & 7) % len(offs_v)]
@@ -2153,8 +2220,16 @@ class AX620ACleanFp32OnnxCompiler:
 
         if op.out_mode == 1:
             y_name = self._emit_activation(y_name, 20, 8)
+        elif op.out_mode == 2:
+            clp = self._uid("fma_clip_i8")
+            self.nodes.append(
+                helper.make_node("Clip", [y_name, self._const_f32_scalar(-128.0), self._const_f32_scalar(127.0)], [clp])
+            )
+            y_name = clp
         elif op.out_mode == 3:
             y_name = self._emit_activation(y_name, 23, 16)
+        elif op.out_mode == 4:
+            y_name = self._emit_activation(y_name, 23, 16, oftr_signed=True)
         elif op.out_mode != 5:
             raise NotImplementedError(f"Clean FP32 FMA out_mode={op.out_mode}")
 
@@ -2197,8 +2272,8 @@ class AX620ACleanFp32OnnxCompiler:
     def _emit_ir_area_resize(self, op: IRAreaResize) -> None:
         # Standalone AreaResize (if not fused into IRAvgPool) -> clean NCHW AveragePool
         x_4d = self._assemble_nchw_from_nhwc(op.x_n[None, ...], op.x_o[None, ...])
-        pad_h = op.kh * ((op.in_h + op.kh - 1) // op.kh)
-        pad_w = op.kw * ((op.in_w + op.kw - 1) // op.kw)
+        pad_h = max(op.kh * ((op.in_h + op.kh - 1) // op.kh), op.out_h * op.kh)
+        pad_w = max(op.kw * ((op.in_w + op.kw - 1) // op.kw), op.out_w * op.kw)
         cur = x_4d
         if pad_h != op.in_h or pad_w != op.in_w:
             p = self._uid("ar_pad")
@@ -2453,6 +2528,9 @@ class AX620ACleanFp32OnnxCompiler:
                     cur = c_u8
                 self.nodes.append(helper.make_node("Cast", [cur], [out.gname], to=TensorProto.UINT8))
                 self.graph_outputs.append(helper.make_tensor_value_info(out.gname, TensorProto.UINT8, out.shape))
+            elif out.out_bpe == 2:
+                self.nodes.append(helper.make_node("Cast", [cur], [out.gname], to=TensorProto.UINT16))
+                self.graph_outputs.append(helper.make_tensor_value_info(out.gname, TensorProto.UINT16, out.shape))
             else:
                 # Avoid extra Identity node if `cur` is produced by a single-output internal node
                 self.nodes.append(helper.make_node("Identity", [cur], [out.gname]))

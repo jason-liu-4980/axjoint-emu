@@ -87,6 +87,25 @@ inline void DepthwiseEpilogue16(int32x4_t acc0, int32x4_t acc1,
             vst1q_u16(tail + 8, pack23);
             std::memcpy(dst, tail, static_cast<std::size_t>(lanes) * 2u);
         }
+    } else if (quant_mode == kQuantModeI16) {
+        const float32x4_t lo_lim = vdupq_n_f32(-32768.0f);
+        const float32x4_t hi_lim = vdupq_n_f32(32767.0f);
+        const int16x8_t pack01 = vcombine_s16(
+            vqmovn_s32(vcvtq_s32_f32(vminq_f32(vmaxq_f32(vrndnq_f32(y0), lo_lim), hi_lim))),
+            vqmovn_s32(vcvtq_s32_f32(vminq_f32(vmaxq_f32(vrndnq_f32(y1), lo_lim), hi_lim))));
+        const int16x8_t pack23 = vcombine_s16(
+            vqmovn_s32(vcvtq_s32_f32(vminq_f32(vmaxq_f32(vrndnq_f32(y2), lo_lim), hi_lim))),
+            vqmovn_s32(vcvtq_s32_f32(vminq_f32(vmaxq_f32(vrndnq_f32(y3), lo_lim), hi_lim))));
+        if (lanes >= 16) {
+            std::int16_t* dst16 = reinterpret_cast<std::int16_t*>(dst);
+            vst1q_s16(dst16, pack01);
+            vst1q_s16(dst16 + 8, pack23);
+        } else {
+            std::int16_t tail[16];
+            vst1q_s16(tail, pack01);
+            vst1q_s16(tail + 8, pack23);
+            std::memcpy(dst, tail, static_cast<std::size_t>(lanes) * 2u);
+        }
     } else {
         if (lanes >= 16) {
             float* dst_f32 = reinterpret_cast<float*>(dst);

@@ -393,6 +393,43 @@ class UnpackSubIP(WireMessage):
     }
 
 
+class ResizeSubIP(WireMessage):
+    _FIELDS = {
+        1: ("resize_ch", _T_INT32, False, None),
+        2: ("resize_bit", _T_INT32, False, None),
+        3: ("resize_w_ratio", _T_FLOAT, False, None),
+        4: ("resize_h_ratio", _T_FLOAT, False, None),
+        5: ("resize_signed", _T_BOOL, False, None),
+        6: ("resize_in_w", _T_INT32, False, None),
+        7: ("resize_in_h", _T_INT32, False, None),
+        8: ("resize_out_w", _T_INT32, False, None),
+        9: ("resize_out_h", _T_INT32, False, None),
+        10: ("resize_context_ilc_range", _T_INT32, True, None),
+        11: ("resize_context_olc_range", _T_INT32, True, None),
+        12: ("resize_context_tot_ilc", _T_INT32, False, None),
+        13: ("resize_context_tot_olc", _T_INT32, False, None),
+        14: ("align_centers", _T_BOOL, False, None),
+        15: ("resize_context_icc_range", _T_INT32, True, None),
+        16: ("resize_context_occ_range", _T_INT32, True, None),
+        17: ("resize_context_tot_icc", _T_INT32, False, None),
+        18: ("resize_context_tot_occ", _T_INT32, False, None),
+    }
+
+
+class ExtractSubIp(WireMessage):
+    _FIELDS = {
+        1: ("in_byte", _T_INT32, False, None),
+        2: ("out_byte", _T_INT32, False, None),
+        3: ("pos", _T_INT32, False, None),
+    }
+
+
+class TransposeSubIP(WireMessage):
+    _FIELDS = {
+        1: ("mode", _T_INT32, False, None),
+    }
+
+
 class AreaResizeSubIP(WireMessage):
     _FIELDS = {
         1: ("resize_ch", _T_INT32, False, None),
@@ -543,7 +580,7 @@ class UnknownSubIP(WireMessage):
 class SubIP(WireMessage):
     _FIELDS = {
         1: ("padding", _T_MSG, False, PaddingSubIP),
-        2: ("resize", _T_MSG, False, UnknownSubIP),
+        2: ("resize", _T_MSG, False, ResizeSubIP),
         3: ("yuv_format", _T_MSG, False, YUVFormatSubIP),
         4: ("ccm", _T_MSG, False, CCMSubIP),
         5: ("affine", _T_MSG, False, AffineSubIP),
@@ -551,14 +588,14 @@ class SubIP(WireMessage):
         7: ("pack", _T_MSG, False, PackSubIP),
         8: ("bgr_pack", _T_MSG, False, BGRPackSubIP),
         9: ("unpack", _T_MSG, False, UnpackSubIP),
-        10: ("extract", _T_MSG, False, UnknownSubIP),
+        10: ("extract", _T_MSG, False, ExtractSubIp),
         11: ("area_resize", _T_MSG, False, AreaResizeSubIP),
         12: ("bilinear_resize", _T_MSG, False, BilinearResizeSubIP),
         13: ("bgr_unpack", _T_MSG, False, BGRUnpackSubIP),
         14: ("byte_crop", _T_MSG, False, ByteCropSubIP),
         15: ("fma", _T_MSG, False, FMASubIP),
         16: ("haar", _T_MSG, False, UnknownSubIP),
-        17: ("transpose", _T_MSG, False, UnknownSubIP),
+        17: ("transpose", _T_MSG, False, TransposeSubIP),
     }
     _ONEOFS = {
         "sub_ip": tuple(spec[0] for spec in _FIELDS.values()),

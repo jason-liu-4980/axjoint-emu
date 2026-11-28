@@ -67,6 +67,13 @@ enum WeightLayout : std::uint32_t {
     kWeightLayoutDwHwc = 1u,
 };
 
+// `kOpConv` flags (`OpDesc::l[0]`)
+constexpr std::int64_t kConvFlagOftrSigned = 1LL << 0;  // pm=23 signed int16 output
+constexpr std::int64_t kConvFlagFtrOffset0 = 1LL << 1;  // conv_ftr_offset=0 odd weights
+
+// `kOpFma` flags (`OpDesc::l[0]`)
+constexpr std::int64_t kFmaFlagFtz = 1LL << 8;  // flush float32 subnormals to signed zero
+
 // Structured tensor-assembly node kinds (`AsmNode::kind`)
 enum AsmKind : std::uint8_t {
     kAsmDirectView = 0u,
@@ -201,12 +208,16 @@ static_assert(offsetof(OutputDesc, out_elems) == 48, "OutputDesc::out_elems @ 0x
 //               i[14]=pt, i[15]=pb, i[16]=pl, i[17]=pr,
 //               i[18]=group, i[19]=pv_raw, i[20]=if_bit, i[21]=pm,
 //               i[22]=out_bit, i[23]=lp, i[24]=pp, i[25]=weight_layout,
-//               i[26..29]=weight / scale / bias / offset blob ids
+//               i[26..29]=weight / scale / bias / offset blob ids,
+//               l[0]=flags (bit 0: signed 16-bit output for pm=23,
+//                           bit 1: conv_ftr_offset == 0 odd weights)
 //
 // OP_MAXPOOL    i[0]=in_asm_idx, i[1]=N, i[2]=H, i[3]=W, i[4]=C, i[5]=lp, i[6]=pp
 //
 // OP_YUV_CCM    i[0]=y_asm_idx, i[1]=uv_asm_idx, i[2]=H, i[3]=W, i[4]=fmt_42x,
-//               i[5..16]=M[4][3] int32, i[17..20]=O[4] int32
+//               i[5..16]=M[4][3] int32, i[17..20]=O[4] int32,
+//               i[21]=shift bits (0 defaults to 12),
+//               i[22]=clamp max (0 defaults to 255)
 //
 // OP_FMA        i[0..3]=channel asm idx, i[4..7]=channel length,
 //               i[8..11]=f32 offset idx, i[12..15]=f32 offset length,
@@ -214,7 +225,11 @@ static_assert(offsetof(OutputDesc, out_elems) == 48, "OutputDesc::out_elems @ 0x
 //               i[19]=stats abs, i[20]=stats method, i[21]=stats pixel repeat,
 //               i[22]=stats scale bits, i[23]=has_idrc, i[24]=idrc exp offset,
 //               i[25]=idrc input sign, i[26]=idrc LUT blob id,
-//               i[27]=out mode, i[28]=num wiring, i[29]=wiring aux idx
+//               i[27]=out mode (1=u8, 2=i8, 3=u16, 4=i16, 5=f32),
+//               i[28]=num wiring, i[29]=wiring aux idx,
+//               l[0]=flags (bits [2*c+1:2*c] per-channel decode:
+//                           0=none, 1=int8, 2=int16, 3=uint4 nibble;
+//                           bit 8: flush float32 subnormals to signed zero)
 //
 // OP_PACK       i[0]=in_asm_idx, i[1]=pack mode
 // OP_UNPACK     i[0]=in_asm_idx, i[1]=unpack mode

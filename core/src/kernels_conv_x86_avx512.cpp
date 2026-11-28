@@ -54,6 +54,13 @@ inline void Avx512Epilogue16(__m512i acc, __m512i voff, __m512 vsc, __m512 vbi,
         yr = _mm512_min_ps(_mm512_max_ps(yr, vzero), _mm512_set1_ps(65535.0f));
         const __m256i y16 = _mm512_cvtepi32_epi16(_mm512_cvtps_epi32(yr));
         _mm256_mask_storeu_epi16(dst, mask, y16);
+    } else if constexpr (kQuantMode == kQuantModeI16) {
+        __m512 yr = _mm512_roundscale_ps(
+            yf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        yr = _mm512_min_ps(_mm512_max_ps(yr, _mm512_set1_ps(-32768.0f)),
+                           _mm512_set1_ps(32767.0f));
+        const __m256i y16 = _mm512_cvtepi32_epi16(_mm512_cvtps_epi32(yr));
+        _mm256_mask_storeu_epi16(dst, mask, y16);
     } else {
         _mm512_mask_storeu_ps(dst, mask, yf);
     }
@@ -94,6 +101,13 @@ inline void Avx512Epilogue16U16(__m512i hi32, __m512i lo32, __m512i off_lo64,
         yr = _mm512_min_ps(_mm512_max_ps(yr, vzero), _mm512_set1_ps(65535.0f));
         _mm256_mask_storeu_epi16(dst, mask,
                                  _mm512_cvtepi32_epi16(_mm512_cvtps_epi32(yr)));
+    } else if constexpr (kQuantMode == kQuantModeI16) {
+        __m512 yr = _mm512_roundscale_ps(
+            yf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        yr = _mm512_min_ps(_mm512_max_ps(yr, _mm512_set1_ps(-32768.0f)),
+                           _mm512_set1_ps(32767.0f));
+        _mm256_mask_storeu_epi16(dst, mask,
+                                 _mm512_cvtepi32_epi16(_mm512_cvtps_epi32(yr)));
     } else {
         _mm512_mask_storeu_ps(dst, mask, yf);
     }
@@ -108,8 +122,9 @@ void Avx512Conv3x3StripU8Impl(int strip_rows, int pre_ow, int oc_g, int k4_c,
                               const float* bi_g, std::uint8_t* out_strip_g,
                               int out_ch_total, float qmax) {
     const std::size_t out_bpe =
-        (kQuantMode == kQuantModeU8) ? 1u
-                                     : ((kQuantMode == kQuantModeU16) ? 2u : 4u);
+        (kQuantMode == kQuantModeU8)
+            ? 1u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 2u : 4u);
     const std::size_t row_stride_b = static_cast<std::size_t>(out_ch_total) * out_bpe;
     const std::size_t out_line_b = static_cast<std::size_t>(pre_ow) * row_stride_b;
     const std::size_t panel_bytes = static_cast<std::size_t>(9 * k4_c) * 64u;
@@ -241,8 +256,9 @@ void Avx512GemmPackedU8Impl(int row_count, int oc_g, int k4,
                             const float* bi_g, std::uint8_t* out_base,
                             int out_ch_total, float qmax) {
     const std::size_t out_bpe =
-        (kQuantMode == kQuantModeU8) ? 1u
-                                     : ((kQuantMode == kQuantModeU16) ? 2u : 4u);
+        (kQuantMode == kQuantModeU8)
+            ? 1u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 2u : 4u);
     const std::size_t row_stride_b = static_cast<std::size_t>(out_ch_total) * out_bpe;
     const std::size_t b_panel_bytes = static_cast<std::size_t>(k4) * 64u;
     const std::size_t a_block_bytes = static_cast<std::size_t>(k4) * 128u;
@@ -374,8 +390,9 @@ void Avx512Conv3x3RowU16Impl(int pre_ow, int oc_g, int k4_c, int width_stride,
                              const float* bi_g, std::uint8_t* out_row_g,
                              int out_ch_total, float qmax) {
     const std::size_t out_bpe =
-        (kQuantMode == kQuantModeU8) ? 1u
-                                     : ((kQuantMode == kQuantModeU16) ? 2u : 4u);
+        (kQuantMode == kQuantModeU8)
+            ? 1u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 2u : 4u);
     const std::size_t row_stride_b = static_cast<std::size_t>(out_ch_total) * out_bpe;
     const std::size_t panel_bytes = static_cast<std::size_t>(9 * k4_c) * 64u;
     const std::size_t w_stride_b = static_cast<std::size_t>(width_stride) * 4u;
@@ -491,8 +508,9 @@ void Avx512GemmPackedU16Impl(int row_count, int oc_g, int k4,
                              const float* bi_g, std::uint8_t* out_base,
                              int out_ch_total, float qmax) {
     const std::size_t out_bpe =
-        (kQuantMode == kQuantModeU8) ? 1u
-                                     : ((kQuantMode == kQuantModeU16) ? 2u : 4u);
+        (kQuantMode == kQuantModeU8)
+            ? 1u
+            : ((kQuantMode == kQuantModeU16 || kQuantMode == kQuantModeI16) ? 2u : 4u);
     const std::size_t row_stride_b = static_cast<std::size_t>(out_ch_total) * out_bpe;
     const std::size_t b_panel_bytes = static_cast<std::size_t>(k4) * 64u;
     const std::size_t a_block_bytes = static_cast<std::size_t>(k4) * 128u;
