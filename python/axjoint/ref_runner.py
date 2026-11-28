@@ -462,6 +462,93 @@ def _subip_area_resize(data: bytearray, cfg: Any) -> bytearray:
     return bytearray(np.ascontiguousarray(out.astype("<u2")).tobytes())
 
 
+def _bilinear_resize_params(cfg: Any) -> Tuple[int, int, int, int, int, int, int, int, int, bool, bool]:
+    """Decode Q32.32 fixed-point step/start coordinates for BilinearResizeSubIP."""
+    ch = int(cfg.resize_ch)
+    bit = int(cfg.resize_bit)
+    if bit != 16:
+        raise NotImplementedError(f"Unsupported bilinear_resize bit={bit}")
+    in_w = int(cfg.resize_in_w)
+    in_h = int(cfg.resize_in_h)
+    out_w = int(cfg.resize_out_w)
+    out_h = int(cfg.resize_out_h)
+    ac = 0 if bool(cfg.align_centers) else 1
+    w_off = int(cfg.resize_w_offset) & 0xFFFFFFFF
+    h_off = int(cfg.resize_h_offset) & 0xFFFFFFFF
+
+    tot_icc = int(cfg.resize_context_tot_icc)
+    tot_occ = int(cfg.resize_context_tot_occ)
+    occ_start = int(cfg.resize_context_occ_range[0]) if cfg.resize_context_occ_range else 0
+    if tot_icc > 0 and tot_occ > 0:
+        step_w = ((tot_icc - ac) << 32) // (tot_occ - ac)
+        start_w = (w_off + step_w * occ_start) & 0xFFFFFFFF
+    else:
+        step_w = (1 << 32) if in_w == out_w else ((in_w - ac) << 32) // (out_w - ac)
+        start_w = w_off
+    if step_w == (2 << 32):
+        step_w = (2 << 32) - 1
+
+    tot_ilc = int(cfg.resize_context_tot_ilc)
+    tot_olc = int(cfg.resize_context_tot_olc)
+    olc_start = int(cfg.resize_context_olc_range[0]) if cfg.resize_context_olc_range else 0
+    if tot_ilc > 0 and tot_olc > 0:
+        step_h = ((tot_ilc - ac) << 32) // (tot_olc - ac)
+        start_h = (h_off + step_h * olc_start) & 0xFFFFFFFF
+    else:
+        step_h = (1 << 32) if in_h == out_h else ((in_h - ac) << 32) // (out_h - ac)
+        start_h = h_off
+    if step_h == (2 << 32):
+        step_h = (2 << 32) - 1
+
+    return (
+        ch,
+        in_h,
+        in_w,
+        out_h,
+        out_w,
+        start_h,
+        step_h,
+        start_w,
+        step_w,
+        bool(cfg.resize_in_signed),
+        bool(cfg.resize_out_signed),
+    )
+
+
+def _subip_bilinear_resize(data: bytearray, cfg: Any) -> bytearray:
+    """Bit-exact DMA Q32.32 bilinear resize SubIP on 16-bit NHWC tiles."""
+    ch, in_h, in_w, out_h, out_w, start_h, step_h, start_w, step_w, in_signed, out_signed = (
+        _bilinear_resize_params(cfg)
+    )
+    arr = np.frombuffer(data, dtype="<u2", count=in_h * in_w * ch).reshape(in_h, in_w, ch).astype(np.uint64)
+    if in_signed:
+        arr = arr ^ np.uint64(0x8000)
+
+    oy = np.arange(out_h, dtype=np.uint64)
+    py = np.uint64(start_h) + oy * np.uint64(step_h)
+    y0 = np.minimum(py >> np.uint64(32), np.uint64(in_h - 1)).astype(np.int64)
+    y1 = np.minimum(y0 + 1, in_h - 1)
+    wy1 = ((py & np.uint64(0xFFFFFFFF)) + np.uint64(0x8000)) >> np.uint64(16)
+    wy0 = np.uint64(0x10000) - wy1
+
+    # Separable vertical pass in exact uint64
+    v = arr[y0] * wy0[:, None, None] + arr[y1] * wy1[:, None, None]
+
+    ox = np.arange(out_w, dtype=np.uint64)
+    px = np.uint64(start_w) + ox * np.uint64(step_w)
+    x0 = np.minimum(px >> np.uint64(32), np.uint64(in_w - 1)).astype(np.int64)
+    x1 = np.minimum(x0 + 1, in_w - 1)
+    wx1 = ((px & np.uint64(0xFFFFFFFF)) + np.uint64(0x8000)) >> np.uint64(16)
+    wx0 = np.uint64(0x10000) - wx1
+
+    # Horizontal pass + Q32 round-half-up
+    h = v[:, x0, :] * wx0[None, :, None] + v[:, x1, :] * wx1[None, :, None]
+    out = (h + np.uint64(0x80000000)) >> np.uint64(32)
+    if out_signed:
+        out = out ^ np.uint64(0x8000)
+    return bytearray(np.ascontiguousarray(out.astype("<u2")).tobytes())
+
+
 def _subip_affine(data: bytearray, cfg: Any) -> bytearray:
     """Bit-exact DMA Q8 per-channel affine SubIP on 16-bit elements.
 
@@ -963,6 +1050,8 @@ class AX620ANativeSession:
                     cur = _subip_bgr_unpack(cur, fval)
                 elif name == "area_resize":
                     cur = _subip_area_resize(cur, fval)
+                elif name == "bilinear_resize":
+                    cur = _subip_bilinear_resize(cur, fval)
                 elif name == "affine":
                     cur = _subip_affine(cur, fval)
                 elif name == "fma":

@@ -350,6 +350,31 @@ inline bool ValidateAxirPlan(const axir::FileHeader& header, const axir::OpDesc*
                 }
                 break;
             }
+            case axir::kOpBilinearResize: {
+                if (!asm_index_in_range(op.i[0])) {
+                    return Fail(error, "bilinear_resize input asm index out of range");
+                }
+                if (op.i[1] <= 0 || op.i[2] <= 0 || op.i[3] <= 0 || op.i[4] <= 0 || op.i[5] <= 0) {
+                    return Fail(error, "bilinear_resize dimensions must be positive");
+                }
+                if (op.out_dtype != static_cast<std::uint32_t>(axir::kDtypeU16) ||
+                    asm_nodes[op.i[0]].dst_dtype != static_cast<std::uint8_t>(axir::kDtypeU16)) {
+                    return Fail(error, "bilinear_resize requires uint16 input and output");
+                }
+                const std::uint64_t expected_in =
+                    static_cast<std::uint64_t>(op.i[1]) * static_cast<std::uint64_t>(op.i[2]) *
+                    static_cast<std::uint64_t>(op.i[5]);
+                const std::uint64_t expected_out =
+                    static_cast<std::uint64_t>(op.i[3]) * static_cast<std::uint64_t>(op.i[4]) *
+                    static_cast<std::uint64_t>(op.i[5]);
+                if (asm_nodes[op.i[0]].total_elems != expected_in || op.out_elems != expected_out) {
+                    return Fail(error, "bilinear_resize tensor element count mismatch");
+                }
+                if (op.l[0] < 0 || op.l[1] < 0 || op.l[2] < 0 || op.l[3] < 0) {
+                    return Fail(error, "bilinear_resize Q32.32 step/start must be non-negative");
+                }
+                break;
+            }
             default:
                 return Fail(error, "unknown opcode");
         }

@@ -34,6 +34,7 @@ from .ir_compiler import (
     AX620AMergedOnnxCompiler,
     IRAffine,
     IRAreaResize,
+    IRBilinearResize,
     IRConv,
     IRFma,
     IRInput,
@@ -61,6 +62,7 @@ OP_PACK = 5
 OP_UNPACK = 6
 OP_AREA_RESIZE = 7
 OP_AFFINE = 8
+OP_BILINEAR_RESIZE = 9
 
 WL_SME_16x4 = 0
 WL_DW_HWC = 1
@@ -944,6 +946,17 @@ class AxirBuilder:
                     ival[2 + j] = int(op.k_q8[j])
                     ival[6 + j] = int(op.th[j])
                     lval[j] = int(op.b_q8[j])
+
+            elif isinstance(op, IRBilinearResize):
+                op_type = OP_BILINEAR_RESIZE
+                in_asm = self.build_asm(op.x_n, op.x_o, DTYPE_U16)
+                used_slots.update(self.asm_src_slots[in_asm])
+                ival[0] = in_asm
+                ival[1], ival[2] = int(op.in_h), int(op.in_w)
+                ival[3], ival[4], ival[5] = int(op.out_h), int(op.out_w), int(op.ch)
+                ival[6], ival[7] = 1 if op.in_signed else 0, 1 if op.out_signed else 0
+                lval[0], lval[1] = int(op.start_h), int(op.step_h)
+                lval[2], lval[3] = int(op.start_w), int(op.step_w)
 
             else:
                 raise NotImplementedError(f"Unhandled IR op type: {op.op_type}")

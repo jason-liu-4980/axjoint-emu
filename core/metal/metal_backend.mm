@@ -95,6 +95,11 @@ struct AreaResizeParams {
     int64_t bias;
 };
 
+struct BilinearResizeParams {
+    uint64_t start_h, step_h, start_w, step_w;
+    int32_t in_h, in_w, out_h, out_w, ch, in_signed, out_signed, _pad;
+};
+
 struct AffineParams {
     uint32_t n;
     int32_t is_signed;
@@ -174,9 +179,9 @@ struct AsmRunsParams {
     uint32_t total_elems;
     uint32_t dst_dt;
     int32_t ndim, is_contig, n_runs;
+    uint32_t runs_base;
     int32_t shape[6];
     int64_t dst_strides[6];
-    RunEntry runs[32];
 };
 
 struct GatherPoolEntry {
@@ -192,9 +197,9 @@ struct AsmGatherParams {
     uint32_t dst_dt;
     uint64_t const_byte_off;
     int32_t ndim, is_contig, n_const, n_pool;
+    uint32_t pool_base, _pad0;
     int32_t shape[6];
     int64_t dst_strides[6];
-    GatherPoolEntry pool[16];
 };
 
 // Global Metal 4 Context
@@ -228,6 +233,7 @@ struct MetalGlobal {
     id<MTLComputePipelineState> p_pack = nil;
     id<MTLComputePipelineState> p_unpack = nil;
     id<MTLComputePipelineState> p_area_resize = nil;
+    id<MTLComputePipelineState> p_bilinear_resize = nil;
     id<MTLComputePipelineState> p_affine = nil;
     id<MTLComputePipelineState> p_memcpy_u4 = nil;
     id<MTLComputePipelineState> p_asm_affine_3d = nil;
@@ -350,6 +356,7 @@ struct MetalGlobal {
             load(p_pack,              "k_pack");
             load(p_unpack,            "k_unpack");
             load(p_area_resize,       "k_area_resize");
+            load(p_bilinear_resize,   "k_bilinear_resize");
             load(p_affine,            "k_affine");
             load(p_memcpy_u4,         "k_memcpy_u4");
             load(p_asm_affine_3d,     "k_asm_affine_3d");
@@ -474,10 +481,14 @@ struct MetalModelImpl {
     std::vector<int32_t>    i32_aux;
     std::vector<float>      f32_aux;
 
-    id<MTLBuffer> blob_buf    = nil;
-    id<MTLBuffer> f32_aux_buf = nil;
-    id<MTLBuffer> hwio_buf    = nil;
-    std::vector<size_t> op_hwio_off;
+    id<MTLBuffer> blob_buf     = nil;
+    id<MTLBuffer> f32_aux_buf  = nil;
+    id<MTLBuffer> hwio_buf     = nil;
+    id<MTLBuffer> asm_runs_buf = nil;
+    id<MTLBuffer> asm_pool_buf = nil;
+    std::vector<size_t>   op_hwio_off;
+    std::vector<uint32_t> asm_runs_base;
+    std::vector<uint32_t> asm_pool_base;
 
     std::vector<size_t>  in_byte_offs;
     size_t               total_in_bytes = 64;
@@ -492,7 +503,7 @@ struct MetalModelImpl {
     size_t               total_out_bytes = 64;
 
     size_t scr_asm_off[4]  = {};
-    size_t scr_asm_core    = 0;
+    std::vector<size_t> scr_asm_core;
     size_t scr_pad_hi      = 0;
     size_t scr_pad_lo      = 0;
     size_t scr_acc_hi      = 0;
@@ -643,7 +654,8 @@ static void encode_fill_dispatch(id<MTLComputeCommandEncoder> enc,
 
 static void encode_asm_into(const MetalModelImpl& m, const MetalExecCtx& ctx,
                             id<MTLComputeCommandEncoder> enc,
-                            int32_t node_idx, BufRef dst, const int64_t* dst_strides) {
+                            int32_t node_idx, BufRef dst, const int64_t* dst_strides,
+                            int repeat_depth = 0) {
     const AsmNode& nd = m.asm_nodes[node_idx];
     const uint32_t dst_dt = nd.dst_dtype;
     const size_t dst_bpe = DtypeBytes(dst_dt);
@@ -705,7 +717,7 @@ static void encode_asm_into(const MetalModelImpl& m, const MetalExecCtx& ctx,
             int64_t off_el = 0;
             for (int d = 0; d < ndim; ++d) off_el += (int64_t)lo[d] * dst_strides[d];
             BufRef child_dst = {dst.buf, dst.off + (size_t)off_el * dst_bpe};
-            encode_asm_into(m, ctx, enc, nd.src_slot, child_dst, dst_strides);
+            encode_asm_into(m, ctx, enc, nd.src_slot, child_dst, dst_strides, repeat_depth);
             break;
         }
         case kAsmSplitAxis: {
@@ -717,7 +729,7 @@ static void encode_asm_into(const MetalModelImpl& m, const MetalExecCtx& ctx,
                 int32_t child = triples[3 * c + 0];
                 int32_t s0    = triples[3 * c + 1];
                 BufRef child_dst = {dst.buf, dst.off + (size_t)((int64_t)s0 * ax_stride_b)};
-                encode_asm_into(m, ctx, enc, child, child_dst, dst_strides);
+                encode_asm_into(m, ctx, enc, child, child_dst, dst_strides, repeat_depth);
             }
             break;
         }
@@ -729,8 +741,8 @@ static void encode_asm_into(const MetalModelImpl& m, const MetalExecCtx& ctx,
             c_strides[ndim - 1] = 1;
             for (int d = ndim - 2; d >= 0; --d) c_strides[d] = c_strides[d + 1] * cnd.shape[d + 1];
 
-            BufRef core_ref = {ctx.scratch_buf, m.scr_asm_core};
-            encode_asm_into(m, ctx, enc, child, core_ref, c_strides);
+            BufRef core_ref = {ctx.scratch_buf, m.scr_asm_core[(size_t)repeat_depth]};
+            encode_asm_into(m, ctx, enc, child, core_ref, c_strides, repeat_depth + 1);
 
             AsmBlockRepeatParams p{};
             p.total_elems = (uint32_t)nd.total_elems;
@@ -749,64 +761,37 @@ static void encode_asm_into(const MetalModelImpl& m, const MetalExecCtx& ctx,
             break;
         }
         case kAsmRuns1d: {
-            int n_runs = nd.param0;
-            const int32_t* triples = m.i32_aux.data() + nd.aux_idx;
+            const int n_runs = nd.param0;
             AsmRunsParams p{};
             p.total_elems = (uint32_t)nd.total_elems;
             p.dst_dt = dst_dt; p.ndim = ndim; p.is_contig = contig ? 1 : 0; p.n_runs = n_runs;
+            p.runs_base = m.asm_runs_base[node_idx];
             for (int d = 0; d < 6; ++d) { p.shape[d] = nd.shape[d]; p.dst_strides[d] = dst_strides[d]; }
-            uint32_t cursor = 0;
-            for (int r = 0; r < n_runs; ++r) {
-                int32_t slot = triples[3 * r + 0];
-                int32_t off  = triples[3 * r + 1];
-                int32_t rlen = triples[3 * r + 2];
-                RunEntry re{};
-                re.cursor_start = cursor;
-                re.rlen = (uint32_t)rlen;
-                if (slot < 0) {
-                    re.src_kind = 2u;
-                    re.src_byte_off = (uint64_t)(uint32_t)off;
-                    re.src_dt = dst_dt;
-                } else {
-                    uint32_t sdt = m.ops[slot].out_dtype;
-                    re.src_kind = m.slot_kind(slot);
-                    re.src_byte_off = m.slot_byte_off(slot) + (size_t)off * DtypeBytes(sdt);
-                    re.src_dt = sdt;
-                }
-                p.runs[r] = re;
-                cursor += (uint32_t)rlen;
-            }
-            [enc setBuffer:ctx.input_buf offset:0 atIndex:0];
-            [enc setBuffer:ctx.arena_buf offset:0 atIndex:1];
-            [enc setBuffer:dst.buf offset:dst.off atIndex:2];
-            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc setBuffer:ctx.input_buf  offset:0 atIndex:0];
+            [enc setBuffer:ctx.arena_buf  offset:0 atIndex:1];
+            [enc setBuffer:m.asm_runs_buf offset:0 atIndex:2];
+            [enc setBuffer:dst.buf        offset:dst.off atIndex:3];
+            [enc setBytes:&p length:sizeof(p) atIndex:4];
             dispatch_1d(enc, G.p_asm_runs, nd.total_elems);
             break;
         }
         case kAsmGather: {
             const int n_const = nd.src_slot;
             const int n_pool  = nd.param0;
-            const int32_t* pool_aux = m.i32_aux.data() + nd.aux_idx;
             AsmGatherParams p{};
             p.total_elems = (uint32_t)nd.total_elems;
             p.dst_dt = dst_dt;
             p.const_byte_off = (nd.blob_id >= 0) ? m.blobs[nd.blob_id].offset : 0;
             p.ndim = ndim; p.is_contig = contig ? 1 : 0; p.n_const = n_const; p.n_pool = n_pool;
+            p.pool_base = m.asm_pool_base[node_idx];
             for (int d = 0; d < 6; ++d) { p.shape[d] = nd.shape[d]; p.dst_strides[d] = dst_strides[d]; }
-            for (int pi = 0; pi < n_pool; ++pi) {
-                int slot = pool_aux[2 * pi + 0];
-                int base = pool_aux[2 * pi + 1];
-                p.pool[pi].src_byte_off = m.slot_byte_off(slot);
-                p.pool[pi].base_idx = base;
-                p.pool[pi].src_kind = m.slot_kind(slot);
-                p.pool[pi].src_dt   = m.ops[slot].out_dtype;
-            }
-            [enc setBuffer:ctx.input_buf offset:0 atIndex:0];
-            [enc setBuffer:ctx.arena_buf offset:0 atIndex:1];
-            [enc setBuffer:m.blob_buf    offset:0 atIndex:2];
-            [enc setBuffer:m.blob_buf    offset:(size_t)m.blobs[nd.blob_id2].offset atIndex:3];
-            [enc setBuffer:dst.buf       offset:dst.off atIndex:4];
-            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc setBuffer:ctx.input_buf  offset:0 atIndex:0];
+            [enc setBuffer:ctx.arena_buf  offset:0 atIndex:1];
+            [enc setBuffer:m.blob_buf     offset:0 atIndex:2];
+            [enc setBuffer:m.blob_buf     offset:(size_t)m.blobs[nd.blob_id2].offset atIndex:3];
+            [enc setBuffer:m.asm_pool_buf offset:0 atIndex:4];
+            [enc setBuffer:dst.buf        offset:dst.off atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
             dispatch_1d(enc, G.p_asm_gather, nd.total_elems);
             break;
         }
@@ -831,7 +816,7 @@ static BufRef encode_asm_root(const MetalModelImpl& m, const MetalExecCtx& ctx,
     int64_t strides[6] = {};
     strides[nd.ndim - 1] = 1;
     for (int d = nd.ndim - 2; d >= 0; --d) strides[d] = strides[d + 1] * nd.shape[d + 1];
-    encode_asm_into(m, ctx, enc, node_idx, dst, strides);
+    encode_asm_into(m, ctx, enc, node_idx, dst, strides, 0);
     return dst;
 }
 
@@ -1204,6 +1189,28 @@ static void encode_op_area_resize(const MetalModelImpl& m, const MetalExecCtx& c
     dispatch_3d(enc, mtl_global().p_area_resize, (uint32_t)p.ch, (uint32_t)p.out_w, (uint32_t)p.out_h);
 }
 
+static void encode_op_bilinear_resize(const MetalModelImpl& m, const MetalExecCtx& ctx,
+                                      id<MTLComputeCommandEncoder> enc, const OpDesc& op, BufRef dst) {
+    BufRef x = encode_asm_root(m, ctx, enc, op.i[0], 0);
+    BilinearResizeParams p{};
+    p.start_h = (uint64_t)op.l[0];
+    p.step_h  = (uint64_t)op.l[1];
+    p.start_w = (uint64_t)op.l[2];
+    p.step_w  = (uint64_t)op.l[3];
+    p.in_h = op.i[1];
+    p.in_w = op.i[2];
+    p.out_h = op.i[3];
+    p.out_w = op.i[4];
+    p.ch = op.i[5];
+    p.in_signed = op.i[6];
+    p.out_signed = op.i[7];
+    p._pad = 0;
+    [enc setBuffer:x.buf   offset:x.off   atIndex:0];
+    [enc setBuffer:dst.buf offset:dst.off atIndex:1];
+    [enc setBytes:&p length:sizeof(p) atIndex:2];
+    dispatch_3d(enc, mtl_global().p_bilinear_resize, (uint32_t)p.ch, (uint32_t)p.out_w, (uint32_t)p.out_h);
+}
+
 static void encode_op_affine(const MetalModelImpl& m, const MetalExecCtx& ctx,
                              id<MTLComputeCommandEncoder> enc, const OpDesc& op, BufRef dst) {
     BufRef x = encode_asm_root(m, ctx, enc, op.i[0], 0);
@@ -1253,16 +1260,21 @@ static int run_metal_impl(MetalModelImpl& m, const void* const* in_ptrs, void* c
                 case kOpFma:         encode_op_fma(m, ctx, enc, op, dst); break;
                 case kOpPack:        encode_op_pack(m, ctx, enc, op, dst); break;
                 case kOpUnpack:      encode_op_unpack(m, ctx, enc, op, dst); break;
-                case kOpAreaResize: encode_op_area_resize(m, ctx, enc, op, dst); break;
-                case kOpAffine:      encode_op_affine(m, ctx, enc, op, dst); break;
+                case kOpAreaResize:     encode_op_area_resize(m, ctx, enc, op, dst); break;
+                case kOpAffine:         encode_op_affine(m, ctx, enc, op, dst); break;
+                case kOpBilinearResize: encode_op_bilinear_resize(m, ctx, enc, op, dst); break;
                 default: return false;
             }
             return true;
         };
 
         if (!op_times_us) {
+            // Split large op graphs across multiple command buffers so a single
+            // encoder never hits Metal's per-command-buffer inline argument limit.
+            constexpr uint32_t kOpsPerCmdBuf = 256u;
             id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            uint32_t ops_in_cb = 0u;
 
             for (uint32_t s = m.hdr.num_inputs; s < m.hdr.num_slots; ++s) {
                 if (!encode_one_op(enc, s)) {
@@ -1271,6 +1283,13 @@ static int run_metal_impl(MetalModelImpl& m, const void* const* in_ptrs, void* c
                     return -1;
                 }
                 if (op_types_out) op_types_out[s] = m.ops[s].op_type;
+                if (++ops_in_cb >= kOpsPerCmdBuf && s + 1u < m.hdr.num_slots) {
+                    [enc endEncoding];
+                    [cb commit];
+                    cb = [queue commandBufferWithUnretainedReferences];
+                    enc = [cb computeCommandEncoder];
+                    ops_in_cb = 0u;
+                }
             }
 
             for (uint32_t oi = 0; oi < m.hdr.num_outputs; ++oi) {
@@ -1280,7 +1299,7 @@ static int run_metal_impl(MetalModelImpl& m, const void* const* in_ptrs, void* c
                 int64_t strides[6] = {};
                 strides[nd.ndim - 1] = 1;
                 for (int d = nd.ndim - 2; d >= 0; --d) strides[d] = strides[d + 1] * nd.shape[d + 1];
-                encode_asm_into(m, ctx, enc, od.asm_idx, {ctx.output_buf, m.out_byte_offs[oi]}, strides);
+                encode_asm_into(m, ctx, enc, od.asm_idx, {ctx.output_buf, m.out_byte_offs[oi]}, strides, 0);
             }
 
             [enc endEncoding];
@@ -1521,6 +1540,67 @@ MetalModel* Load(const char* path) {
         }
         m.total_arena_bytes = std::max<size_t>(a_cur, 64);
 
+        // Pre-build static GPU lookup tables for kAsmRuns1d and kAsmGather so
+        // arbitrary run/pool counts never overflow fixed inline parameter structs.
+        m.asm_runs_base.assign(m.asm_nodes.size(), 0u);
+        m.asm_pool_base.assign(m.asm_nodes.size(), 0u);
+        std::vector<RunEntry> all_runs;
+        std::vector<GatherPoolEntry> all_pool;
+        for (size_t ni = 0; ni < m.asm_nodes.size(); ++ni) {
+            const AsmNode& nd = m.asm_nodes[ni];
+            if (nd.kind == kAsmRuns1d) {
+                m.asm_runs_base[ni] = static_cast<uint32_t>(all_runs.size());
+                const int n_runs = nd.param0;
+                const int32_t* triples = m.i32_aux.data() + nd.aux_idx;
+                uint32_t cursor = 0;
+                for (int r = 0; r < n_runs; ++r) {
+                    int32_t slot = triples[3 * r + 0];
+                    int32_t off  = triples[3 * r + 1];
+                    int32_t rlen = triples[3 * r + 2];
+                    RunEntry re{};
+                    re.cursor_start = cursor;
+                    re.rlen = (uint32_t)rlen;
+                    if (slot < 0) {
+                        re.src_kind = 2u;
+                        re.src_byte_off = (uint64_t)(uint32_t)off;
+                        re.src_dt = nd.dst_dtype;
+                    } else {
+                        uint32_t sdt = m.ops[slot].out_dtype;
+                        re.src_kind = m.slot_kind(slot);
+                        re.src_byte_off = m.slot_byte_off(slot) + (size_t)off * DtypeBytes(sdt);
+                        re.src_dt = sdt;
+                    }
+                    all_runs.push_back(re);
+                    cursor += (uint32_t)rlen;
+                }
+            } else if (nd.kind == kAsmGather) {
+                m.asm_pool_base[ni] = static_cast<uint32_t>(all_pool.size());
+                const int n_pool = nd.param0;
+                const int32_t* pool_aux = m.i32_aux.data() + nd.aux_idx;
+                for (int pi = 0; pi < n_pool; ++pi) {
+                    int slot = pool_aux[2 * pi + 0];
+                    int base = pool_aux[2 * pi + 1];
+                    GatherPoolEntry pe{};
+                    pe.src_byte_off = m.slot_byte_off(slot);
+                    pe.base_idx = base;
+                    pe.src_kind = m.slot_kind(slot);
+                    pe.src_dt   = m.ops[slot].out_dtype;
+                    pe.pad0     = 0u;
+                    all_pool.push_back(pe);
+                }
+            }
+        }
+        size_t runs_bytes = std::max<size_t>(all_runs.size() * sizeof(RunEntry), 64);
+        m.asm_runs_buf = [dev newBufferWithLength:runs_bytes options:opts];
+        if (!all_runs.empty()) {
+            std::memcpy(m.asm_runs_buf.contents, all_runs.data(), all_runs.size() * sizeof(RunEntry));
+        }
+        size_t pool_bytes = std::max<size_t>(all_pool.size() * sizeof(GatherPoolEntry), 64);
+        m.asm_pool_buf = [dev newBufferWithLength:pool_bytes options:opts];
+        if (!all_pool.empty()) {
+            std::memcpy(m.asm_pool_buf.contents, all_pool.data(), all_pool.size() * sizeof(GatherPoolEntry));
+        }
+
         // Output layout
         m.out_byte_offs.resize(m.hdr.num_outputs, 0);
         m.out_direct_view.assign(m.hdr.num_outputs, false);
@@ -1539,20 +1619,44 @@ MetalModel* Load(const char* path) {
 
         // Scratch layout
         size_t max_asm[4] = {64, 64, 64, 64};
-        size_t max_asm_core = 64, max_pad_hi = 64, max_pad_lo = 64;
+        std::vector<size_t> max_asm_core;
+        size_t max_pad_hi = 64, max_pad_lo = 64;
         size_t max_acc_hi = 64, max_pre_pool = 64, max_fma = 64;
 
-        for (const auto& nd : m.asm_nodes) {
+        // Allocate disjoint scratch buffers per kAsmBlockRepeat nesting depth so
+        // nested repeats never alias their core input with their output buffer.
+        std::vector<int> seen_rdepth(m.asm_nodes.size(), -1);
+        std::function<void(int32_t, int)> scan_asm = [&](int32_t ni, int rdepth) {
+            if (ni < 0 || seen_rdepth[(size_t)ni] >= rdepth) return;
+            seen_rdepth[(size_t)ni] = rdepth;
+            const AsmNode& nd = m.asm_nodes[(size_t)ni];
             if (nd.kind == kAsmBlockRepeat) {
-                const AsmNode& cnd = m.asm_nodes[nd.src_slot];
-                max_asm_core = std::max(max_asm_core, (size_t)cnd.total_elems * DtypeBytes(cnd.dst_dtype));
+                const AsmNode& cnd = m.asm_nodes[(size_t)nd.src_slot];
+                if ((size_t)rdepth >= max_asm_core.size()) {
+                    max_asm_core.resize((size_t)rdepth + 1, 64);
+                }
+                max_asm_core[(size_t)rdepth] = std::max(
+                    max_asm_core[(size_t)rdepth],
+                    (size_t)cnd.total_elems * DtypeBytes(cnd.dst_dtype));
+                scan_asm(nd.src_slot, rdepth + 1);
+            } else if (nd.kind == kAsmPadNd) {
+                scan_asm(nd.src_slot, rdepth);
+            } else if (nd.kind == kAsmSplitAxis) {
+                const int32_t* triples = m.i32_aux.data() + nd.aux_idx;
+                for (int c = 0; c < nd.param0; ++c) {
+                    scan_asm(triples[3 * c + 0], rdepth);
+                }
             }
-        }
+        };
         auto note_asm = [&](int slot_idx, int32_t asm_idx) {
             if (asm_idx < 0) return;
             const AsmNode& nd = m.asm_nodes[asm_idx];
             max_asm[slot_idx] = std::max(max_asm[slot_idx], (size_t)nd.total_elems * DtypeBytes(nd.dst_dtype));
+            scan_asm(asm_idx, 0);
         };
+        for (uint32_t oi = 0; oi < m.hdr.num_outputs; ++oi) {
+            if (!m.out_direct_view[oi]) scan_asm(m.outputs[oi].asm_idx, 0);
+        }
         for (uint32_t s = m.hdr.num_inputs; s < m.hdr.num_slots; ++s) {
             const OpDesc& op = m.ops[s];
             if (op.op_type == kOpConv) {
@@ -1583,14 +1687,18 @@ MetalModel* Load(const char* path) {
                 max_fma = std::max(max_fma, (size_t)op.out_elems * 4);
             } else if (op.op_type == kOpMaxPool || op.op_type == kOpPack ||
                        op.op_type == kOpUnpack || op.op_type == kOpAreaResize ||
-                       op.op_type == kOpAffine) {
+                       op.op_type == kOpAffine || op.op_type == kOpBilinearResize) {
                 note_asm(0, op.i[0]);
             }
         }
 
         size_t scur = 0;
         for (int i = 0; i < 4; ++i) { m.scr_asm_off[i] = scur; scur += align64(max_asm[i]); }
-        m.scr_asm_core = scur; scur += align64(max_asm_core);
+        m.scr_asm_core.resize(max_asm_core.size());
+        for (size_t d = 0; d < max_asm_core.size(); ++d) {
+            m.scr_asm_core[d] = scur;
+            scur += align64(max_asm_core[d]);
+        }
         m.scr_pad_hi   = scur; scur += align64(max_pad_hi);
         m.scr_pad_lo   = scur; scur += align64(max_pad_lo);
         m.scr_acc_hi   = scur; scur += align64(max_acc_hi);

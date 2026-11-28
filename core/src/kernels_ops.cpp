@@ -592,4 +592,110 @@ void ExecAffineOp(const ModelPlan& plan, ExecContext& context,
     }
 }
 
+void ExecBilinearResizeOp(const ModelPlan& plan, ExecContext& context,
+                          const axir::OpDesc& op, std::uint8_t* out,
+                          int num_threads) {
+    const std::uint16_t* source = reinterpret_cast<const std::uint16_t*>(
+        EvalAsmRoot(plan, context, op.i[0], context.asm_scratch[0]));
+    std::uint16_t* dst = reinterpret_cast<std::uint16_t*>(out);
+    const int in_h = op.i[1];
+    const int in_w = op.i[2];
+    const int out_h = op.i[3];
+    const int out_w = op.i[4];
+    const int channels = op.i[5];
+    const bool input_signed = (op.i[6] != 0);
+    const bool output_signed = (op.i[7] != 0);
+    const std::uint64_t start_h = static_cast<std::uint64_t>(op.l[0]);
+    const std::uint64_t step_h = static_cast<std::uint64_t>(op.l[1]);
+    const std::uint64_t start_w = static_cast<std::uint64_t>(op.l[2]);
+    const std::uint64_t step_w = static_cast<std::uint64_t>(op.l[3]);
+
+    std::vector<int> x0_tab(static_cast<std::size_t>(out_w));
+    std::vector<int> x1_tab(static_cast<std::size_t>(out_w));
+    std::vector<std::uint64_t> wx0_tab(static_cast<std::size_t>(out_w));
+    std::vector<std::uint64_t> wx1_tab(static_cast<std::size_t>(out_w));
+    for (int ow = 0; ow < out_w; ++ow) {
+        const std::uint64_t px =
+            start_w + static_cast<std::uint64_t>(ow) * step_w;
+        const std::uint64_t ix = px >> 32u;
+        const int x0 = (ix >= static_cast<std::uint64_t>(in_w - 1))
+                           ? (in_w - 1)
+                           : static_cast<int>(ix);
+        const int x1 = (x0 + 1 < in_w) ? (x0 + 1) : (in_w - 1);
+        const std::uint64_t wx1 = ((px & 0xFFFFFFFFull) + 0x8000ull) >> 16u;
+        x0_tab[static_cast<std::size_t>(ow)] = x0;
+        x1_tab[static_cast<std::size_t>(ow)] = x1;
+        wx0_tab[static_cast<std::size_t>(ow)] = 0x10000ull - wx1;
+        wx1_tab[static_cast<std::size_t>(ow)] = wx1;
+    }
+
+    const std::size_t in_row_stride =
+        static_cast<std::size_t>(in_w) * static_cast<std::size_t>(channels);
+    const std::size_t out_row_stride =
+        static_cast<std::size_t>(out_w) * static_cast<std::size_t>(channels);
+    const std::uint16_t in_xor = input_signed ? 0x8000u : 0u;
+    const std::uint16_t out_xor = output_signed ? 0x8000u : 0u;
+
+    auto run_rows = [&](int row_begin, int row_end, int) {
+        for (int oh = row_begin; oh < row_end; ++oh) {
+            const std::uint64_t py =
+                start_h + static_cast<std::uint64_t>(oh) * step_h;
+            const std::uint64_t iy = py >> 32u;
+            const int y0 = (iy >= static_cast<std::uint64_t>(in_h - 1))
+                               ? (in_h - 1)
+                               : static_cast<int>(iy);
+            const int y1 = (y0 + 1 < in_h) ? (y0 + 1) : (in_h - 1);
+            const std::uint64_t wy1 = ((py & 0xFFFFFFFFull) + 0x8000ull) >> 16u;
+            const std::uint64_t wy0 = 0x10000ull - wy1;
+
+            const std::uint16_t* row0 =
+                source + static_cast<std::size_t>(y0) * in_row_stride;
+            const std::uint16_t* row1 =
+                source + static_cast<std::size_t>(y1) * in_row_stride;
+            std::uint16_t* dst_row =
+                dst + static_cast<std::size_t>(oh) * out_row_stride;
+
+            for (int ow = 0; ow < out_w; ++ow) {
+                const std::size_t off0 =
+                    static_cast<std::size_t>(
+                        x0_tab[static_cast<std::size_t>(ow)]) *
+                    static_cast<std::size_t>(channels);
+                const std::size_t off1 =
+                    static_cast<std::size_t>(
+                        x1_tab[static_cast<std::size_t>(ow)]) *
+                    static_cast<std::size_t>(channels);
+                const std::uint64_t wx0 = wx0_tab[static_cast<std::size_t>(ow)];
+                const std::uint64_t wx1 = wx1_tab[static_cast<std::size_t>(ow)];
+                std::uint16_t* out_px =
+                    dst_row + static_cast<std::size_t>(ow) *
+                                  static_cast<std::size_t>(channels);
+                for (int c = 0; c < channels; ++c) {
+                    const std::uint64_t p00 =
+                        static_cast<std::uint64_t>(row0[off0 + c] ^ in_xor);
+                    const std::uint64_t p01 =
+                        static_cast<std::uint64_t>(row0[off1 + c] ^ in_xor);
+                    const std::uint64_t p10 =
+                        static_cast<std::uint64_t>(row1[off0 + c] ^ in_xor);
+                    const std::uint64_t p11 =
+                        static_cast<std::uint64_t>(row1[off1 + c] ^ in_xor);
+                    const std::uint64_t v0 = wy0 * p00 + wy1 * p10;
+                    const std::uint64_t v1 = wy0 * p01 + wy1 * p11;
+                    const std::uint64_t h = wx0 * v0 + wx1 * v1;
+                    const std::uint16_t val = static_cast<std::uint16_t>(
+                        ((h + 0x80000000ull) >> 32u) & 0xFFFFull);
+                    out_px[c] = static_cast<std::uint16_t>(val ^ out_xor);
+                }
+            }
+        }
+    };
+
+    const std::size_t total_work =
+        static_cast<std::size_t>(out_h) * out_row_stride;
+    if (num_threads > 1 && out_h >= 4 && total_work >= 4096u) {
+        GlobalPool().ParallelFor(out_h, num_threads, run_rows);
+    } else {
+        run_rows(0, out_h, 0);
+    }
+}
+
 }  // namespace axjoint::detail

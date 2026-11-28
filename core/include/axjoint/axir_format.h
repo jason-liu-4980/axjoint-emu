@@ -56,6 +56,7 @@ enum OpType : std::uint32_t {
     kOpUnpack = 6u,
     kOpAreaResize = 7u,
     kOpAffine = 8u,
+    kOpBilinearResize = 9u,
 };
 
 // Convolution weight packing (`OpDesc::i[25]`)
@@ -221,6 +222,9 @@ static_assert(offsetof(OutputDesc, out_elems) == 48, "OutputDesc::out_elems @ 0x
 //               i[5]=ch, i[6]=kw, i[7]=kh, i[8]=in_signed, i[9]=out_signed
 // OP_AFFINE     i[0]=in_asm_idx, i[1]=signed flag, i[2..5]=k_q8, i[6..9]=th,
 //               l[0..3]=b_q8
+// OP_BILINEAR_RESIZE i[0]=in_asm_idx, i[1]=in_h, i[2]=in_w, i[3]=out_h,
+//               i[4]=out_w, i[5]=ch, i[6]=in_signed, i[7]=out_signed,
+//               l[0]=start_h, l[1]=step_h, l[2]=start_w, l[3]=step_w (Q32.32)
 
 }  // namespace axir
 

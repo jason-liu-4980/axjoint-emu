@@ -873,6 +873,156 @@ def test_conv_drc_stride2_continue_and_argmax() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_bilinear_resize_pipeline() -> None:
+    """Synthetic end-to-end test for MV(pack -> bilinear_resize -> unpack)
+    including sub-pixel offsets, context ranges, and signed bit toggling."""
+    in_h, in_w, ch = 4, 6, 4
+    out_h, out_w = 7, 11
+    tot_ilc, tot_olc = 8, 15
+    olc0 = 3
+    h_off = 0x12345678
+    w_off = 0x00800001
+    rng = np.random.default_rng(77)
+    x_u8 = rng.integers(0, 256, size=(1, in_h, in_w, ch), dtype=np.uint8)
+
+    # Exact reference: Pack(mode=0 -> v << 8) -> BilinearResize(signed in/out) -> Unpack(mode=0 -> v >> 8)
+    x_u16 = (x_u8[0].astype(np.uint16) << 8)
+    step_h = ((tot_ilc - 1) << 32) // (tot_olc - 1)
+    step_w = ((in_w - 1) << 32) // (out_w - 1)
+    start_h = (h_off + step_h * olc0) & 0xFFFFFFFF
+    start_w = w_off & 0xFFFFFFFF
+
+    y_u16 = np.zeros((out_h, out_w, ch), dtype=np.uint16)
+    x_u = (x_u16 ^ 0x8000).astype(np.uint64)
+    for oy in range(out_h):
+        py = start_h + oy * step_h
+        y0 = min(py >> 32, in_h - 1)
+        y1 = min(y0 + 1, in_h - 1)
+        wy1 = ((py & 0xFFFFFFFF) + 0x8000) >> 16
+        wy0 = 0x10000 - wy1
+        for ox in range(out_w):
+            px = start_w + ox * step_w
+            x0 = min(px >> 32, in_w - 1)
+            x1 = min(x0 + 1, in_w - 1)
+            wx1 = ((px & 0xFFFFFFFF) + 0x8000) >> 16
+            wx0 = 0x10000 - wx1
+            v0 = wy0 * x_u[y0, x0] + wy1 * x_u[y1, x0]
+            v1 = wy0 * x_u[y0, x1] + wy1 * x_u[y1, x1]
+            val = ((wx0 * v0 + wx1 * v1 + 0x80000000) >> 32) & 0xFFFF
+            y_u16[oy, ox] = (val ^ 0x8000).astype(np.uint16)
+    y_ref = (y_u16 >> 8).astype(np.uint8).reshape(1, out_h, out_w, ch)
+
+    in_sz = in_h * in_w * ch
+    out_sz = out_h * out_w * ch
+
+    def _detail(addr: int, subsize: int) -> bytes:
+        return _pb_packed_i32(8, [addr]) + _pb_varint(3, subsize)
+
+    pack_pb = _pb_varint(1, 0) + _pb_varint(2, 8)
+    br_pb = (
+        _pb_varint(1, ch)
+        + _pb_varint(2, 16)
+        + _pb_varint(5, 1)  # resize_in_signed
+        + _pb_varint(6, 1)  # resize_out_signed
+        + _pb_varint(7, in_w)
+        + _pb_varint(8, in_h)
+        + _pb_varint(9, out_w)
+        + _pb_varint(10, out_h)
+        + _pb_packed_i32(12, [olc0, olc0 + out_h])
+        + _pb_varint(13, tot_ilc)
+        + _pb_varint(14, tot_olc)
+        + _pb_varint(16, 0)  # align_centers=False
+        + _pb_varint(17, w_off)
+        + _pb_varint(18, h_off)
+    )
+    unpack_pb = _pb_varint(1, 0) + _pb_varint(2, 8)
+    dma_stream = (
+        _pb_bytes(1, _pb_bytes(7, pack_pb))
+        + _pb_bytes(1, _pb_bytes(12, br_pb))
+        + _pb_bytes(1, _pb_bytes(9, unpack_pb))
+    )
+    mv_br = (
+        _pb_bytes(1, _detail(0x10000, in_sz))
+        + _pb_bytes(2, dma_stream)
+        + _pb_bytes(3, _detail(0x20000, out_sz))
+    )
+    ld_in = _pb_bytes(1, _detail(0, in_sz)) + _pb_bytes(4, _detail(0x10000, in_sz))
+    st_out = _pb_bytes(1, _detail(0x20000, out_sz)) + _pb_bytes(4, _detail(in_sz, out_sz))
+
+    cmds_pb = (
+        _pb_bytes(1, _pb_bytes(4, ld_in))
+        + _pb_bytes(1, _pb_bytes(6, mv_br))
+        + _pb_bytes(1, _pb_bytes(5, st_out))
+    )
+    base_addrs_pb = (
+        _pb_bytes(1, _pb_str(1, "data") + _pb_varint(2, 0) + _pb_varint(3, in_sz))
+        + _pb_bytes(2, _pb_str(1, "op_out") + _pb_varint(2, in_sz) + _pb_varint(3, in_sz + out_sz))
+    )
+    pm_zlib = zlib.compress(_pb_bytes(1, cmds_pb) + _pb_bytes(2, base_addrs_pb) + _pb_varint(9, 1))
+    extra_info = _build_flatbuffer_extra_info([
+        ("data", 1, 0, [1, in_h, in_w, ch], 8),
+        ("op_out", 2, 0, [1, out_h, out_w, ch], 8),
+    ])
+    dot_neu = _build_flatbuffer_dot_neu(b"\x00" * 64, extra_info, pm_zlib)
+    topo_pb = (
+        _pb_bytes(3, _pb_str(1, "part_0") + _pb_str(2, "data"))
+        + _pb_bytes(4, _pb_str(1, "part_0") + _pb_str(2, "op_out"))
+        + _pb_str(5, "output")
+        + _pb_str(7, "input")
+    )
+
+    tmp = Path(tempfile.mkdtemp(prefix="axjoint_br_test_"))
+    try:
+        jp = tmp / "bilinear_resize.joint"
+        with tarfile.open(jp, "w:gz") as tf:
+            for nm, blob in (("topo.bin", topo_pb), ("part_0.neu", dot_neu)):
+                ti = tarfile.TarInfo(nm)
+                ti.size = len(blob)
+                tf.addfile(ti, io.BytesIO(blob))
+
+        axir_p = tmp / "bilinear_resize.axir"
+        compile_joint_to_axir(jp, axir_p)
+        with AxirSession(axir_p, backend="cpu") as scpu:
+            y_c1 = scpu.run({"input": x_u8}, num_threads=1)["output"]
+            y_c4 = scpu.run({"input": x_u8}, num_threads=4)["output"]
+            assert y_c1.tobytes() == y_ref.tobytes(), "BilinearResize CPU(1T) mismatch"
+            assert y_c4.tobytes() == y_ref.tobytes(), "BilinearResize CPU(4T) mismatch"
+        if metal_available():
+            with AxirSession(axir_p, backend="metal") as smtl:
+                y_mt = smtl.run({"input": x_u8})["output"]
+                assert y_mt.tobytes() == y_ref.tobytes(), "BilinearResize Metal 4 mismatch"
+        try:
+            import torch  # noqa: F401
+            from axjoint.ref_runner import AX620ANativeSession
+            ref_b = AX620ANativeSession(jp).run_raw({"data": x_u8.tobytes()})["op_out"]
+            assert ref_b == y_ref.tobytes(), "BilinearResize ref_runner mismatch"
+        except ImportError:
+            pass
+        try:
+            import onnx
+            import onnxruntime as ort
+            from axjoint.ir_compiler import export_joint_to_onnx_merged
+            from axjoint.onnx_clean_fp32 import export_joint_to_onnx_clean_fp32
+            from axjoint.onnx_nchw_opt import optimize_onnx_model
+
+            ex_p = tmp / "br_exact.onnx"
+            m, _ = export_joint_to_onnx_merged(jp, ex_p)
+            m_opt, _ = optimize_onnx_model(m)
+            onnx.save(m_opt, str(ex_p))
+            y_ort = ort.InferenceSession(str(ex_p), providers=["CPUExecutionProvider"]).run(None, {"input": x_u8})[0]
+            assert np.ascontiguousarray(y_ort).tobytes() == y_ref.tobytes(), "BilinearResize ONNX(opt) mismatch"
+
+            fp_p = tmp / "br_fp32.onnx"
+            export_joint_to_onnx_clean_fp32(jp, fp_p)
+            y_fp = ort.InferenceSession(str(fp_p), providers=["CPUExecutionProvider"]).run(None, {"input": x_u8})[0]
+            assert y_fp.shape == y_ref.shape and np.all(np.isfinite(y_fp))
+        except ImportError:
+            pass
+        print("  [PASS] synthetic bilinear_resize (sub-pixel + signed + ONNX) 0 B diff")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     print("axjoint-emu self-contained Python test suite")
     test_wire_pb()
@@ -880,6 +1030,7 @@ def main() -> int:
     test_bgr_pack_unpack()
     test_synthetic_end_to_end()
     test_conv_drc_stride2_continue_and_argmax()
+    test_bilinear_resize_pipeline()
     print("ALL PYTHON SELF-CONTAINED TESTS PASSED")
     return 0
 

@@ -49,6 +49,7 @@ from .ir_compiler import (
     AX620AMergedOnnxCompiler,
     IRAffine,
     IRAreaResize,
+    IRBilinearResize,
     IRConv,
     IRFma,
     IRInput,
@@ -2215,6 +2216,80 @@ class AX620ACleanFp32OnnxCompiler:
             ap = sl
         self._register_nchw_prod(op.pid, ap, (1, op.out_h, op.out_w, op.ch))
 
+    def _emit_ir_bilinear_resize(self, op: IRBilinearResize) -> None:
+        x_4d = self._assemble_nchw_from_nhwc(op.x_n[None, ...], op.x_o[None, ...])
+        ac = 0 if op.align_centers else 1
+        can_use_resize = (
+            op.start_h == 0
+            and op.start_w == 0
+            and op.in_signed == op.out_signed
+            and (op.in_h == op.out_h or op.out_h > ac)
+            and (op.in_w == op.out_w or op.out_w > ac)
+        )
+        if can_use_resize:
+            exp_sh = (1 << 32) if op.in_h == op.out_h else (((op.in_h - ac) << 32) // (op.out_h - ac))
+            exp_sw = (1 << 32) if op.in_w == op.out_w else (((op.in_w - ac) << 32) // (op.out_w - ac))
+            if exp_sh == (2 << 32):
+                exp_sh -= 1
+            if exp_sw == (2 << 32):
+                exp_sw -= 1
+            can_use_resize = (op.step_h == exp_sh and op.step_w == exp_sw)
+        if can_use_resize:
+            ctm = "asymmetric" if op.align_centers else "align_corners"
+            out = self._uid("br_resize")
+            sizes = self._const_i64([1, op.ch, op.out_h, op.out_w])
+            roi = self._add_init_dedup("br_roi", np.empty(0, dtype=np.float32))
+            scales = self._add_init_dedup("br_scales", np.empty(0, dtype=np.float32))
+            self.nodes.append(
+                helper.make_node(
+                    "Resize",
+                    [x_4d, roi, scales, sizes],
+                    [out],
+                    mode="linear",
+                    coordinate_transformation_mode=ctm,
+                )
+            )
+            self._register_nchw_prod(op.pid, out, (1, op.out_h, op.out_w, op.ch))
+            return
+
+        # H/W-striped bilinear resize with sub-pixel start offset: exact separable NCHW FP32 gather/lerp.
+        oy = np.arange(op.out_h, dtype=np.uint64)
+        py = np.uint64(op.start_h) + oy * np.uint64(op.step_h)
+        y0 = np.minimum(py >> np.uint64(32), np.uint64(op.in_h - 1)).astype(np.int64)
+        y1 = np.minimum(y0 + 1, op.in_h - 1).astype(np.int64)
+        wy1 = ((((py & np.uint64(0xFFFFFFFF)) + np.uint64(0x8000)) >> np.uint64(16)).astype(np.float64) / 65536.0).astype(np.float32)
+        wy0 = (1.0 - wy1).astype(np.float32)
+
+        ox = np.arange(op.out_w, dtype=np.uint64)
+        px = np.uint64(op.start_w) + ox * np.uint64(op.step_w)
+        x0 = np.minimum(px >> np.uint64(32), np.uint64(op.in_w - 1)).astype(np.int64)
+        x1 = np.minimum(x0 + 1, op.in_w - 1).astype(np.int64)
+        wx1 = ((((px & np.uint64(0xFFFFFFFF)) + np.uint64(0x8000)) >> np.uint64(16)).astype(np.float64) / 65536.0).astype(np.float32)
+        wx0 = (1.0 - wx1).astype(np.float32)
+
+        g_y0 = self._uid("br_gy0")
+        g_y1 = self._uid("br_gy1")
+        self.nodes.append(helper.make_node("Gather", [x_4d, self._const_i64(y0.tolist())], [g_y0], axis=2))
+        self.nodes.append(helper.make_node("Gather", [x_4d, self._const_i64(y1.tolist())], [g_y1], axis=2))
+        m_y0 = self._uid("br_my0")
+        m_y1 = self._uid("br_my1")
+        self.nodes.append(helper.make_node("Mul", [g_y0, self._add_init_dedup("br_wy0_f", wy0.reshape(1, 1, op.out_h, 1))], [m_y0]))
+        self.nodes.append(helper.make_node("Mul", [g_y1, self._add_init_dedup("br_wy1_f", wy1.reshape(1, 1, op.out_h, 1))], [m_y1]))
+        v = self._uid("br_v")
+        self.nodes.append(helper.make_node("Add", [m_y0, m_y1], [v]))
+
+        g_x0 = self._uid("br_gx0")
+        g_x1 = self._uid("br_gx1")
+        self.nodes.append(helper.make_node("Gather", [v, self._const_i64(x0.tolist())], [g_x0], axis=3))
+        self.nodes.append(helper.make_node("Gather", [v, self._const_i64(x1.tolist())], [g_x1], axis=3))
+        m_x0 = self._uid("br_mx0")
+        m_x1 = self._uid("br_mx1")
+        self.nodes.append(helper.make_node("Mul", [g_x0, self._add_init_dedup("br_wx0_f", wx0.reshape(1, 1, 1, op.out_w))], [m_x0]))
+        self.nodes.append(helper.make_node("Mul", [g_x1, self._add_init_dedup("br_wx1_f", wx1.reshape(1, 1, 1, op.out_w))], [m_x1]))
+        out = self._uid("br_out")
+        self.nodes.append(helper.make_node("Add", [m_x0, m_x1], [out]))
+        self._register_nchw_prod(op.pid, out, (1, op.out_h, op.out_w, op.ch))
+
     def _emit_ir_affine(self, op: IRAffine) -> None:
         n_e = op.out_len
         x = self._assemble_from_ir(op.x_n, op.x_o)
@@ -2345,6 +2420,8 @@ class AX620ACleanFp32OnnxCompiler:
                 self._emit_ir_unpack(op)
             elif isinstance(op, IRAreaResize):
                 self._emit_ir_area_resize(op)
+            elif isinstance(op, IRBilinearResize):
+                self._emit_ir_bilinear_resize(op)
             elif isinstance(op, IRAffine):
                 self._emit_ir_affine(op)
             else:

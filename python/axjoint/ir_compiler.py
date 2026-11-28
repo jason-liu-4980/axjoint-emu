@@ -65,6 +65,7 @@ from .joint import JointNeuData, ModelMeta, parse_joint_neu, unpack_wbt_weights
 from .ref_runner import (
     AX620ANativeSession,
     _BUILTIN_EXP_DRC,
+    _bilinear_resize_params,
     _dma_read_detail,
     _dma_write_detail,
     _get_addrs,
@@ -382,6 +383,27 @@ class IRAreaResize(IROp):
 
 
 @dataclass
+class IRBilinearResize(IROp):
+    x_n: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int32))  # (in_h, in_w, ch)
+    x_o: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int32))  # (in_h, in_w, ch)
+    in_h: int = 1
+    in_w: int = 1
+    out_h: int = 1
+    out_w: int = 1
+    ch: int = 1
+    start_h: int = 0
+    step_h: int = 0
+    start_w: int = 0
+    step_w: int = 0
+    in_signed: bool = False
+    out_signed: bool = False
+    align_centers: bool = False
+
+    def input_tag_pairs(self) -> List[Tuple[np.ndarray, np.ndarray]]:
+        return [(self.x_n, self.x_o)]
+
+
+@dataclass
 class IRAffine(IROp):
     x_n: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int32))
     x_o: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int32))
@@ -692,6 +714,38 @@ class AX620AMergedOnnxCompiler:
         self.stats["init_area_resize"] += 1
         return _stamp_elem_tags(pid, oh * ow * ch, 2)
 
+    def _record_bilinear_resize(
+        self, nids: np.ndarray, offs: np.ndarray, cfg: Any
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        ch, in_h, in_w, out_h, out_w, start_h, step_h, start_w, step_w, in_signed, out_signed = (
+            _bilinear_resize_params(cfg)
+        )
+        n_in = in_h * in_w * ch
+        xn, xo = _bytes_to_elem_tags(nids[: n_in * 2], offs[: n_in * 2], np.uint16)
+        pid = self._alloc_pid()
+        self.ops[pid] = IRBilinearResize(
+            pid=pid,
+            op_type="bilinear_resize",
+            out_shape=(out_h, out_w, ch),
+            out_bpe=2,
+            x_n=xn.reshape(in_h, in_w, ch),
+            x_o=xo.reshape(in_h, in_w, ch),
+            in_h=in_h,
+            in_w=in_w,
+            out_h=out_h,
+            out_w=out_w,
+            ch=ch,
+            start_h=start_h,
+            step_h=step_h,
+            start_w=start_w,
+            step_w=step_w,
+            in_signed=in_signed,
+            out_signed=out_signed,
+            align_centers=bool(cfg.align_centers),
+        )
+        self.stats["init_bilinear_resize"] += 1
+        return _stamp_elem_tags(pid, out_h * out_w * ch, 2)
+
     def _record_affine(
         self, nids: np.ndarray, offs: np.ndarray, cfg: Any
     ) -> Tuple[np.ndarray, np.ndarray]:
@@ -983,6 +1037,8 @@ class AX620AMergedOnnxCompiler:
                     cur_n, cur_o = self._tag_bgr_unpack(cur_n, cur_o, fv)
                 elif name == "area_resize":
                     cur_n, cur_o = self._record_area_resize(cur_n, cur_o, fv)
+                elif name == "bilinear_resize":
+                    cur_n, cur_o = self._record_bilinear_resize(cur_n, cur_o, fv)
                 elif name == "affine":
                     cur_n, cur_o = self._record_affine(cur_n, cur_o, fv)
                 elif name == "fma":
@@ -1953,6 +2009,55 @@ class AX620AMergedOnnxCompiler:
                     )
                     c_base += ci
                 merged_count += len(ops_g) - 1
+
+        # BilinearResize channel-merge (identical spatial geometry and Q32.32 steps -> concat along C axis=2)
+        br_groups: Dict[Tuple[Any, ...], List[int]] = collections.defaultdict(list)
+        for pid, op in self.ops.items():
+            if isinstance(op, IRBilinearResize):
+                br_groups[
+                    (
+                        op.in_h, op.in_w, op.out_h, op.out_w,
+                        op.start_h, op.step_h, op.start_w, op.step_w,
+                        op.in_signed, op.out_signed, op.align_centers,
+                    )
+                ].append(pid)
+        for key, pids in br_groups.items():
+            if len(pids) < 2:
+                continue
+            for grp in self._filter_independent_subset(pids, parents, levels):
+                if len(grp) < 2:
+                    continue
+                grp.sort(key=lambda p: (self._first_dyn_key(self.ops[p].x_n, self.ops[p].x_o), p))  # type: ignore[attr-defined]
+                ops_g_br: List[IRBilinearResize] = [self.ops[p] for p in grp]  # type: ignore[misc]
+                leader_br = ops_g_br[0]
+                c_tot = sum(o.ch for o in ops_g_br)
+                self.ops[leader_br.pid] = IRBilinearResize(
+                    pid=leader_br.pid,
+                    op_type="bilinear_resize",
+                    out_shape=(leader_br.out_h, leader_br.out_w, c_tot),
+                    out_bpe=2,
+                    x_n=np.concatenate([o.x_n for o in ops_g_br], axis=2),
+                    x_o=np.concatenate([o.x_o for o in ops_g_br], axis=2),
+                    in_h=leader_br.in_h, in_w=leader_br.in_w,
+                    out_h=leader_br.out_h, out_w=leader_br.out_w,
+                    ch=c_tot,
+                    start_h=leader_br.start_h, step_h=leader_br.step_h,
+                    start_w=leader_br.start_w, step_w=leader_br.step_w,
+                    in_signed=leader_br.in_signed, out_signed=leader_br.out_signed,
+                    align_centers=leader_br.align_centers,
+                )
+                c_base = 0
+                for o in ops_g_br:
+                    ci = o.ch
+                    cb = c_base
+                    if o.pid != leader_br.pid:
+                        del self.ops[o.pid]
+                    remap_specs[o.pid] = (
+                        leader_br.pid,
+                        lambda arr, c_i=ci, c_b=cb, c_t=c_tot: (arr // c_i) * c_t + c_b + (arr % c_i),
+                    )
+                    c_base += ci
+                merged_count += len(ops_g_br) - 1
 
         if remap_specs:
             self._apply_batch_remap(remap_specs, consumers)
@@ -4259,6 +4364,70 @@ class AX620AMergedOnnxCompiler:
         self._emitted_flat[op.pid] = (flat, op.out_len, op.out_shape)
         self._reshaped_cache[(op.pid, op.out_shape)] = cur_f
 
+    def _emit_ir_bilinear_resize(self, op: IRBilinearResize) -> None:
+        x_3d_f = self._assemble_nd(op.x_n, op.x_o)  # (in_h, in_w, ch)
+        x_3d = self._uid("br_i64")
+        self.nodes.append(helper.make_node("Cast", [x_3d_f], [x_3d], to=TensorProto.INT64))
+        if op.in_signed:
+            s1 = self._uid("br_in_add")
+            self.nodes.append(helper.make_node("Add", [x_3d, self._const_i64_scalar(32768)], [s1]))
+            s2 = self._uid("br_in_mod")
+            self.nodes.append(helper.make_node("Mod", [s1, self._const_i64_scalar(65536)], [s2]))
+            x_3d = s2
+
+        oy = np.arange(op.out_h, dtype=np.uint64)
+        py = np.uint64(op.start_h) + oy * np.uint64(op.step_h)
+        y0 = np.minimum(py >> np.uint64(32), np.uint64(op.in_h - 1)).astype(np.int64)
+        y1 = np.minimum(y0 + 1, op.in_h - 1).astype(np.int64)
+        wy1 = (((py & np.uint64(0xFFFFFFFF)) + np.uint64(0x8000)) >> np.uint64(16)).astype(np.int64)
+        wy0 = (0x10000 - wy1).astype(np.int64)
+
+        ox = np.arange(op.out_w, dtype=np.uint64)
+        px = np.uint64(op.start_w) + ox * np.uint64(op.step_w)
+        x0 = np.minimum(px >> np.uint64(32), np.uint64(op.in_w - 1)).astype(np.int64)
+        x1 = np.minimum(x0 + 1, op.in_w - 1).astype(np.int64)
+        wx1 = (((px & np.uint64(0xFFFFFFFF)) + np.uint64(0x8000)) >> np.uint64(16)).astype(np.int64)
+        wx0 = (0x10000 - wx1).astype(np.int64)
+
+        g_y0 = self._uid("br_gy0")
+        g_y1 = self._uid("br_gy1")
+        self.nodes.append(helper.make_node("Gather", [x_3d, self._const_i64(y0.tolist())], [g_y0], axis=0))
+        self.nodes.append(helper.make_node("Gather", [x_3d, self._const_i64(y1.tolist())], [g_y1], axis=0))
+        m_y0 = self._uid("br_my0")
+        m_y1 = self._uid("br_my1")
+        self.nodes.append(helper.make_node("Mul", [g_y0, self._add_init_dedup("br_wy0", wy0.reshape(op.out_h, 1, 1))], [m_y0]))
+        self.nodes.append(helper.make_node("Mul", [g_y1, self._add_init_dedup("br_wy1", wy1.reshape(op.out_h, 1, 1))], [m_y1]))
+        v = self._uid("br_v")
+        self.nodes.append(helper.make_node("Add", [m_y0, m_y1], [v]))
+
+        g_x0 = self._uid("br_gx0")
+        g_x1 = self._uid("br_gx1")
+        self.nodes.append(helper.make_node("Gather", [v, self._const_i64(x0.tolist())], [g_x0], axis=1))
+        self.nodes.append(helper.make_node("Gather", [v, self._const_i64(x1.tolist())], [g_x1], axis=1))
+        m_x0 = self._uid("br_mx0")
+        m_x1 = self._uid("br_mx1")
+        self.nodes.append(helper.make_node("Mul", [g_x0, self._add_init_dedup("br_wx0", wx0.reshape(1, op.out_w, 1))], [m_x0]))
+        self.nodes.append(helper.make_node("Mul", [g_x1, self._add_init_dedup("br_wx1", wx1.reshape(1, op.out_w, 1))], [m_x1]))
+        h = self._uid("br_h")
+        self.nodes.append(helper.make_node("Add", [m_x0, m_x1], [h]))
+        hr = self._uid("br_hr")
+        self.nodes.append(helper.make_node("Add", [h, self._const_i64_scalar(0x80000000)], [hr]))
+        cur = self._uid("br_div")
+        self.nodes.append(helper.make_node("Div", [hr, self._const_i64_scalar(0x100000000)], [cur]))
+
+        if op.out_signed:
+            s1 = self._uid("br_out_add")
+            self.nodes.append(helper.make_node("Add", [cur, self._const_i64_scalar(32768)], [s1]))
+            s2 = self._uid("br_out_mod")
+            self.nodes.append(helper.make_node("Mod", [s1, self._const_i64_scalar(65536)], [s2]))
+            cur = s2
+
+        cur_f = self._uid("br_f32")
+        self.nodes.append(helper.make_node("Cast", [cur], [cur_f], to=TensorProto.FLOAT))
+        flat = self._emit_reshape(cur_f, [op.out_len])
+        self._emitted_flat[op.pid] = (flat, op.out_len, op.out_shape)
+        self._reshaped_cache[(op.pid, op.out_shape)] = cur_f
+
     def _emit_ir_affine(self, op: IRAffine) -> None:
         n_e = op.out_len
         x_f = self._assemble_nd(op.x_n, op.x_o)
@@ -4399,6 +4568,8 @@ class AX620AMergedOnnxCompiler:
                 self._emit_ir_unpack(op)
             elif isinstance(op, IRAreaResize):
                 self._emit_ir_area_resize(op)
+            elif isinstance(op, IRBilinearResize):
+                self._emit_ir_bilinear_resize(op)
             elif isinstance(op, IRAffine):
                 self._emit_ir_affine(op)
             else:

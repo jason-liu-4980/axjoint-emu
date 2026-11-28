@@ -865,6 +865,51 @@ kernel void k_area_resize(
     dst[(size_t(oh) * p.out_w + ow) * p.ch + c] = uint16_t(val & 0xFFFF);
 }
 
+struct BilinearResizeParams {
+    uint64_t start_h, step_h, start_w, step_w;
+    int in_h, in_w, out_h, out_w, ch, in_signed, out_signed, _pad;
+};
+
+kernel void k_bilinear_resize(
+    device const uint16_t* x   [[buffer(0)]],
+    device uint16_t*       dst [[buffer(1)]],
+    constant BilinearResizeParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    int c  = int(gid.x);
+    int ow = int(gid.y);
+    int oh = int(gid.z);
+    if (c >= p.ch || ow >= p.out_w || oh >= p.out_h) return;
+
+    uint64_t py = p.start_h + uint64_t(oh) * p.step_h;
+    uint64_t iy = py >> 32u;
+    int y0 = (iy >= uint64_t(p.in_h - 1)) ? (p.in_h - 1) : int(iy);
+    int y1 = (y0 + 1 < p.in_h) ? (y0 + 1) : (p.in_h - 1);
+    uint64_t wy1 = ((py & 0xFFFFFFFFull) + 0x8000ull) >> 16u;
+    uint64_t wy0 = 0x10000ull - wy1;
+
+    uint64_t px = p.start_w + uint64_t(ow) * p.step_w;
+    uint64_t ix = px >> 32u;
+    int x0 = (ix >= uint64_t(p.in_w - 1)) ? (p.in_w - 1) : int(ix);
+    int x1 = (x0 + 1 < p.in_w) ? (x0 + 1) : (p.in_w - 1);
+    uint64_t wx1 = ((px & 0xFFFFFFFFull) + 0x8000ull) >> 16u;
+    uint64_t wx0 = 0x10000ull - wx1;
+
+    uint16_t in_xor  = (p.in_signed  != 0) ? uint16_t(0x8000u) : uint16_t(0u);
+    uint16_t out_xor = (p.out_signed != 0) ? uint16_t(0x8000u) : uint16_t(0u);
+    size_t row0 = size_t(y0) * p.in_w;
+    size_t row1 = size_t(y1) * p.in_w;
+    uint64_t p00 = uint64_t(x[(row0 + x0) * p.ch + c] ^ in_xor);
+    uint64_t p01 = uint64_t(x[(row0 + x1) * p.ch + c] ^ in_xor);
+    uint64_t p10 = uint64_t(x[(row1 + x0) * p.ch + c] ^ in_xor);
+    uint64_t p11 = uint64_t(x[(row1 + x1) * p.ch + c] ^ in_xor);
+    uint64_t v0 = wy0 * p00 + wy1 * p10;
+    uint64_t v1 = wy0 * p01 + wy1 * p11;
+    uint64_t h  = wx0 * v0 + wx1 * v1;
+    uint16_t val = uint16_t(((h + 0x80000000ull) >> 32u) & 0xFFFFull);
+    dst[(size_t(oh) * p.out_w + ow) * p.ch + c] = val ^ out_xor;
+}
+
 struct AffineParams {
     uint32_t n;
     int is_signed;
@@ -1076,26 +1121,28 @@ struct AsmRunsParams {
     uint32_t total_elems;
     uint32_t dst_dt;
     int ndim, is_contig, n_runs;
+    uint32_t runs_base;
     int32_t shape[6];
     int64_t dst_strides[6];
-    RunEntry runs[32];
 };
 
 kernel void k_asm_runs_1d(
-    device const uint8_t* input_buf [[buffer(0)]],
-    device const uint8_t* arena_buf [[buffer(1)]],
-    device uint8_t*       dst       [[buffer(2)]],
-    constant AsmRunsParams& p       [[buffer(3)]],
+    device const uint8_t*  input_buf [[buffer(0)]],
+    device const uint8_t*  arena_buf [[buffer(1)]],
+    device const RunEntry* all_runs  [[buffer(2)]],
+    device uint8_t*        dst       [[buffer(3)]],
+    constant AsmRunsParams& p        [[buffer(4)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= p.total_elems) return;
+    device const RunEntry* runs = all_runs + p.runs_base;
     int lo = 0, hi = p.n_runs - 1;
     while (lo < hi) {
         int mid = (lo + hi + 1) >> 1;
-        if (p.runs[mid].cursor_start <= gid) lo = mid;
+        if (runs[mid].cursor_start <= gid) lo = mid;
         else hi = mid - 1;
     }
-    RunEntry re = p.runs[lo];
+    RunEntry re = runs[lo];
     int64_t dst_idx = flat_to_strided_u32(gid, p.ndim, p.is_contig, p.shape, p.dst_strides);
     if (re.src_kind == 2u) {
         write_raw_bits(dst, p.dst_dt, dst_idx, uint32_t(re.src_byte_off));
@@ -1119,18 +1166,19 @@ struct AsmGatherParams {
     uint32_t dst_dt;
     uint64_t const_byte_off;
     int ndim, is_contig, n_const, n_pool;
+    uint32_t pool_base, _pad0;
     int32_t shape[6];
     int64_t dst_strides[6];
-    GatherPoolEntry pool[16];
 };
 
 kernel void k_asm_gather(
-    device const uint8_t* input_buf [[buffer(0)]],
-    device const uint8_t* arena_buf [[buffer(1)]],
-    device const uint8_t* blob_buf  [[buffer(2)]],
-    device const int32_t* gidx      [[buffer(3)]],
-    device uint8_t*       dst       [[buffer(4)]],
-    constant AsmGatherParams& p     [[buffer(5)]],
+    device const uint8_t*         input_buf [[buffer(0)]],
+    device const uint8_t*         arena_buf [[buffer(1)]],
+    device const uint8_t*         blob_buf  [[buffer(2)]],
+    device const int32_t*         gidx      [[buffer(3)]],
+    device const GatherPoolEntry* all_pool  [[buffer(4)]],
+    device uint8_t*               dst       [[buffer(5)]],
+    constant AsmGatherParams&     p         [[buffer(6)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= p.total_elems) return;
@@ -1141,13 +1189,14 @@ kernel void k_asm_gather(
         write_raw_bits(dst, p.dst_dt, dst_idx, read_raw_bits(ctbl, p.dst_dt, int64_t(gi)));
         return;
     }
+    device const GatherPoolEntry* pool = all_pool + p.pool_base;
     int lo = 0, hi = p.n_pool - 1;
     while (lo < hi) {
         int mid = (lo + hi + 1) >> 1;
-        if (p.pool[mid].base_idx <= gi) lo = mid;
+        if (pool[mid].base_idx <= gi) lo = mid;
         else hi = mid - 1;
     }
-    GatherPoolEntry pe = p.pool[lo];
+    GatherPoolEntry pe = pool[lo];
     device const uint8_t* src_base = (pe.src_kind == 0u ? input_buf : arena_buf) + pe.src_byte_off;
     copy_convert_elem(dst, p.dst_dt, dst_idx, src_base, pe.src_dt, int64_t(gi - pe.base_idx));
 }

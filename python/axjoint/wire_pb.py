@@ -409,6 +409,33 @@ class AreaResizeSubIP(WireMessage):
     }
 
 
+class BilinearResizeSubIP(WireMessage):
+    _FIELDS = {
+        1: ("resize_ch", _T_INT32, False, None),
+        2: ("resize_bit", _T_INT32, False, None),
+        3: ("resize_w_ratio", _T_FLOAT, False, None),
+        4: ("resize_h_ratio", _T_FLOAT, False, None),
+        5: ("resize_in_signed", _T_BOOL, False, None),
+        6: ("resize_out_signed", _T_BOOL, False, None),
+        7: ("resize_in_w", _T_INT32, False, None),
+        8: ("resize_in_h", _T_INT32, False, None),
+        9: ("resize_out_w", _T_INT32, False, None),
+        10: ("resize_out_h", _T_INT32, False, None),
+        11: ("resize_context_ilc_range", _T_INT32, True, None),
+        12: ("resize_context_olc_range", _T_INT32, True, None),
+        13: ("resize_context_tot_ilc", _T_INT32, False, None),
+        14: ("resize_context_tot_olc", _T_INT32, False, None),
+        15: ("resize_mask_value", _T_INT32, True, None),
+        16: ("align_centers", _T_BOOL, False, None),
+        17: ("resize_w_offset", _T_UINT32, False, None),
+        18: ("resize_h_offset", _T_UINT32, False, None),
+        19: ("resize_context_icc_range", _T_INT32, True, None),
+        20: ("resize_context_occ_range", _T_INT32, True, None),
+        21: ("resize_context_tot_icc", _T_INT32, False, None),
+        22: ("resize_context_tot_occ", _T_INT32, False, None),
+    }
+
+
 class ByteCropSubIP(WireMessage):
     _FIELDS = {
         1: ("bubble_bytes", _T_INT32, False, None),
@@ -526,7 +553,7 @@ class SubIP(WireMessage):
         9: ("unpack", _T_MSG, False, UnpackSubIP),
         10: ("extract", _T_MSG, False, UnknownSubIP),
         11: ("area_resize", _T_MSG, False, AreaResizeSubIP),
-        12: ("bilinear_resize", _T_MSG, False, UnknownSubIP),
+        12: ("bilinear_resize", _T_MSG, False, BilinearResizeSubIP),
         13: ("bgr_unpack", _T_MSG, False, BGRUnpackSubIP),
         14: ("byte_crop", _T_MSG, False, ByteCropSubIP),
         15: ("fma", _T_MSG, False, FMASubIP),

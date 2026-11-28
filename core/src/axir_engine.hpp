@@ -151,6 +151,10 @@ void ExecAreaResizeOp(const ModelPlan& plan, ExecContext& context,
 void ExecAffineOp(const ModelPlan& plan, ExecContext& context,
                   const axir::OpDesc& op, std::uint8_t* out);
 
+void ExecBilinearResizeOp(const ModelPlan& plan, ExecContext& context,
+                          const axir::OpDesc& op, std::uint8_t* out,
+                          int num_threads);
+
 // Executes the whole topological op stream and writes the output bindings.
 int RunPlan(ModelPlan& plan, const void* const* input_ptrs,
             void* const* output_ptrs, int num_threads, double* op_times_us,

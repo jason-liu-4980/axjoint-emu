@@ -50,6 +50,7 @@ conv/FMA parameter bounds, and acyclic `AsmNode` references.
 | `6` | `kOpUnpack` | uint16 -> uint8 lane unpack (mode 0: `v >> 8`, mode 1: `v & 0xFF`) |
 | `7` | `kOpAreaResize` | Power-of-two `kw x kh` integer box average with optional `0x8000` signed bias toggle |
 | `8` | `kOpAffine` | Per-4-lane Q8 affine transform: `clamp((v*k_q8 + b_q8 + 128) >> 8, 0, th)` |
+| `9` | `kOpBilinearResize` | Q32.32 fixed-point separable bilinear interpolation on uint16 NHWC tensors with optional `0x8000` signed bias toggle |
 
 ## 4. Convolution Arithmetic & Weight Packing
 

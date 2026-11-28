@@ -660,6 +660,197 @@ void TestSyntheticSubIpsAndU16Conv() {
     std::remove(p.c_str());
 }
 
+void TestBilinearResizeAndMetalAsmEdges() {
+    // 1) kOpBilinearResize with non-zero sub-pixel start offsets, non-power-of-two
+    //    geometry (5x7x6 -> 9x13x6), and signed XOR toggling (in_signed=1, out_signed=1).
+    const int in_h = 5, in_w = 7, ch = 6;
+    const int out_h = 9, out_w = 13;
+    const std::uint64_t step_h = (static_cast<std::uint64_t>(in_h - 1) << 32u) /
+                                 static_cast<std::uint64_t>(out_h - 1);
+    const std::uint64_t step_w = (static_cast<std::uint64_t>(in_w - 1) << 32u) /
+                                 static_cast<std::uint64_t>(out_w - 1);
+    const std::uint64_t start_h = 0x35001234ull;
+    const std::uint64_t start_w = 0x7FFF8001ull;
+
+    std::vector<std::uint16_t> in_u16(static_cast<std::size_t>(in_h * in_w * ch));
+    for (std::size_t i = 0; i < in_u16.size(); ++i) {
+        in_u16[i] = static_cast<std::uint16_t>((i * 4099u + 173u) & 0xFFFFu);
+    }
+
+    std::vector<std::uint16_t> br_ref(static_cast<std::size_t>(out_h * out_w * ch), 0u);
+    for (int oh = 0; oh < out_h; ++oh) {
+        const std::uint64_t py = start_h + static_cast<std::uint64_t>(oh) * step_h;
+        const std::uint64_t iy = py >> 32u;
+        const int y0 = (iy >= static_cast<std::uint64_t>(in_h - 1)) ? (in_h - 1) : static_cast<int>(iy);
+        const int y1 = (y0 + 1 < in_h) ? (y0 + 1) : (in_h - 1);
+        const std::uint64_t wy1 = ((py & 0xFFFFFFFFull) + 0x8000ull) >> 16u;
+        const std::uint64_t wy0 = 0x10000ull - wy1;
+        for (int ow = 0; ow < out_w; ++ow) {
+            const std::uint64_t px = start_w + static_cast<std::uint64_t>(ow) * step_w;
+            const std::uint64_t ix = px >> 32u;
+            const int x0 = (ix >= static_cast<std::uint64_t>(in_w - 1)) ? (in_w - 1) : static_cast<int>(ix);
+            const int x1 = (x0 + 1 < in_w) ? (x0 + 1) : (in_w - 1);
+            const std::uint64_t wx1 = ((px & 0xFFFFFFFFull) + 0x8000ull) >> 16u;
+            const std::uint64_t wx0 = 0x10000ull - wx1;
+            for (int c = 0; c < ch; ++c) {
+                const std::uint64_t p00 = static_cast<std::uint64_t>(in_u16[(y0 * in_w + x0) * ch + c] ^ 0x8000u);
+                const std::uint64_t p01 = static_cast<std::uint64_t>(in_u16[(y0 * in_w + x1) * ch + c] ^ 0x8000u);
+                const std::uint64_t p10 = static_cast<std::uint64_t>(in_u16[(y1 * in_w + x0) * ch + c] ^ 0x8000u);
+                const std::uint64_t p11 = static_cast<std::uint64_t>(in_u16[(y1 * in_w + x1) * ch + c] ^ 0x8000u);
+                const std::uint64_t v0 = wy0 * p00 + wy1 * p10;
+                const std::uint64_t v1 = wy0 * p01 + wy1 * p11;
+                const std::uint64_t h = wx0 * v0 + wx1 * v1;
+                const std::uint16_t val = static_cast<std::uint16_t>(((h + 0x80000000ull) >> 32u) & 0xFFFFull);
+                br_ref[(oh * out_w + ow) * ch + c] = static_cast<std::uint16_t>(val ^ 0x8000u);
+            }
+        }
+    }
+
+    // 2) Nested 2-level kAsmBlockRepeat (2x1x4 -> repeat(4,1,1) -> repeat(1,3,1) = 8x3x4)
+    //    plus a 20-source kAsmGather (regression for >16 pool entries on Metal).
+    SyntheticAxirBuilder b;
+    const std::int32_t s_in = b.AddInput("x_u16", axir::kDtypeU16, {in_h, in_w, ch});
+
+    axir::OpDesc op_br{};
+    op_br.op_type = axir::kOpBilinearResize;
+    op_br.out_dtype = axir::kDtypeU16;
+    op_br.out_elems = static_cast<std::uint64_t>(out_h * out_w * ch);
+    op_br.out_ndim = 3u;
+    op_br.last_use_op = 1000;
+    op_br.out_shape[0] = out_h; op_br.out_shape[1] = out_w; op_br.out_shape[2] = ch;
+    op_br.out_shape[3] = 1; op_br.out_shape[4] = 1; op_br.out_shape[5] = 1;
+    op_br.i[0] = b.AddDirectView(s_in, axir::kDtypeU16, {in_h, in_w, ch});
+    op_br.i[1] = in_h; op_br.i[2] = in_w;
+    op_br.i[3] = out_h; op_br.i[4] = out_w;
+    op_br.i[5] = ch;
+    op_br.i[6] = 1; op_br.i[7] = 1;
+    op_br.l[0] = static_cast<std::int64_t>(start_h);
+    op_br.l[1] = static_cast<std::int64_t>(step_h);
+    op_br.l[2] = static_cast<std::int64_t>(start_w);
+    op_br.l[3] = static_cast<std::int64_t>(step_w);
+    const std::int32_t s_br = b.AddOp(op_br);
+
+    // Create 20 small unpack ops (each 8 u8 elems) to feed a 20-source kAsmGather.
+    std::vector<std::int32_t> pool_slots;
+    std::vector<std::uint8_t> gather_ref(20u * 4u, 0u);
+    for (int k = 0; k < 20; ++k) {
+        axir::OpDesc u{};
+        u.op_type = axir::kOpUnpack;
+        u.out_dtype = axir::kDtypeU8;
+        u.out_elems = 4u;
+        u.out_ndim = 1u;
+        u.last_use_op = 1000;
+        u.out_shape[0] = 4;
+        for (int d = 1; d < 6; ++d) u.out_shape[d] = 1;
+        u.i[0] = b.AddDirectView(s_br, axir::kDtypeU16, {4}, k * 4);
+        u.i[1] = (k & 1);
+        pool_slots.push_back(b.AddOp(u));
+        for (int j = 0; j < 4; ++j) {
+            const std::uint16_t v = br_ref[static_cast<std::size_t>(k * 4 + j)];
+            gather_ref[static_cast<std::size_t>(k * 4 + j)] =
+                (k & 1) ? static_cast<std::uint8_t>(v & 0xFFu) : static_cast<std::uint8_t>(v >> 8u);
+        }
+    }
+
+    // Nested BlockRepeat over first 8 u16 elems (2x1x4 -> 8x1x4 -> 8x3x4).
+    const std::int32_t asm_leaf = b.AddDirectView(s_br, axir::kDtypeU16, {2, 1, 4}, 0);
+    axir::AsmNode rep1{};
+    rep1.kind = axir::kAsmBlockRepeat;
+    rep1.dst_dtype = axir::kDtypeU16;
+    rep1.ndim = 3u;
+    rep1.src_slot = asm_leaf;
+    rep1.blob_id = -1; rep1.blob_id2 = -1;
+    rep1.aux_idx = b.AddInt32Aux({4, 1, 1});
+    rep1.shape[0] = 8; rep1.shape[1] = 1; rep1.shape[2] = 4;
+    rep1.shape[3] = 1; rep1.shape[4] = 1; rep1.shape[5] = 1;
+    rep1.total_elems = 32u;
+    const std::int32_t asm_rep1 = b.AddAsm(rep1);
+
+    axir::AsmNode rep2{};
+    rep2.kind = axir::kAsmBlockRepeat;
+    rep2.dst_dtype = axir::kDtypeU16;
+    rep2.ndim = 3u;
+    rep2.src_slot = asm_rep1;
+    rep2.blob_id = -1; rep2.blob_id2 = -1;
+    rep2.aux_idx = b.AddInt32Aux({1, 3, 1});
+    rep2.shape[0] = 8; rep2.shape[1] = 3; rep2.shape[2] = 4;
+    rep2.shape[3] = 1; rep2.shape[4] = 1; rep2.shape[5] = 1;
+    rep2.total_elems = 96u;
+    const std::int32_t asm_rep2 = b.AddAsm(rep2);
+
+    std::vector<std::uint16_t> rep_ref(96u, 0u);
+    for (int i0 = 0; i0 < 8; ++i0) {
+        for (int i1 = 0; i1 < 3; ++i1) {
+            for (int i2 = 0; i2 < 4; ++i2) {
+                rep_ref[(i0 * 3 + i1) * 4 + i2] = br_ref[(i0 / 4) * 4 + i2];
+            }
+        }
+    }
+
+    // 20-source Gather reading all 20 unpack slots in reverse order.
+    std::vector<std::int32_t> pool_aux;
+    std::vector<std::int32_t> gidx(80u);
+    std::vector<std::uint8_t> g_expected(80u);
+    for (int k = 0; k < 20; ++k) {
+        pool_aux.push_back(pool_slots[static_cast<std::size_t>(k)]);
+        pool_aux.push_back(k * 4);
+    }
+    for (int k = 0; k < 20; ++k) {
+        const int src_k = 19 - k;
+        for (int j = 0; j < 4; ++j) {
+            gidx[static_cast<std::size_t>(k * 4 + j)] = src_k * 4 + j;
+            g_expected[static_cast<std::size_t>(k * 4 + j)] =
+                gather_ref[static_cast<std::size_t>(src_k * 4 + j)];
+        }
+    }
+    axir::AsmNode gnode{};
+    gnode.kind = axir::kAsmGather;
+    gnode.dst_dtype = axir::kDtypeU8;
+    gnode.ndim = 1u;
+    gnode.src_slot = 0;   // n_const = 0
+    gnode.param0 = 20;    // n_pool = 20 (> 16)
+    gnode.blob_id = -1;
+    gnode.blob_id2 = b.AddBlob(gidx.data(), gidx.size() * sizeof(std::int32_t));
+    gnode.aux_idx = b.AddInt32Aux(pool_aux);
+    gnode.shape[0] = 80;
+    for (int d = 1; d < 6; ++d) gnode.shape[d] = 1;
+    gnode.total_elems = 80u;
+    const std::int32_t asm_gather = b.AddAsm(gnode);
+
+    b.AddOutput("y_br", axir::kDtypeU16, {out_h, out_w, ch},
+                b.AddDirectView(s_br, axir::kDtypeU16, {out_h, out_w, ch}));
+    b.AddOutput("y_rep", axir::kDtypeU16, {8, 3, 4}, asm_rep2);
+    b.AddOutput("y_gath", axir::kDtypeU8, {80}, asm_gather);
+
+    const std::string p = TempPath("axjoint_synth_br_asm.axir");
+    Check(b.Write(p), "write synthetic bilinear_resize + asm .axir");
+    std::vector<std::uint8_t> br_bytes(br_ref.size() * sizeof(std::uint16_t));
+    std::memcpy(br_bytes.data(), br_ref.data(), br_bytes.size());
+    std::vector<std::uint8_t> rep_bytes(rep_ref.size() * sizeof(std::uint16_t));
+    std::memcpy(rep_bytes.data(), rep_ref.data(), rep_bytes.size());
+    VerifyCrossBackend(p, {in_u16.data()}, {br_bytes, rep_bytes, g_expected},
+                       "synthetic bilinear_resize + nested repeat + 20-pool gather");
+    std::remove(p.c_str());
+
+    // Negative validation check: kOpBilinearResize with invalid output dtype (u8).
+    SyntheticAxirBuilder bad;
+    const std::int32_t bs = bad.AddInput("x", axir::kDtypeU16, {2, 2, 1});
+    axir::OpDesc bad_br{};
+    bad_br.op_type = axir::kOpBilinearResize;
+    bad_br.out_dtype = axir::kDtypeU8;
+    bad_br.out_elems = 4u;
+    bad_br.out_ndim = 3u;
+    bad_br.last_use_op = 10;
+    bad_br.out_shape[0] = 2; bad_br.out_shape[1] = 2; bad_br.out_shape[2] = 1;
+    bad_br.i[0] = bad.AddDirectView(bs, axir::kDtypeU16, {2, 2, 1});
+    bad_br.i[1] = 2; bad_br.i[2] = 2; bad_br.i[3] = 2; bad_br.i[4] = 2; bad_br.i[5] = 1;
+    bad.AddOp(bad_br);
+    const std::string bad_p = TempPath("axjoint_bad_br.axir");
+    Check(bad.Write(bad_p), "write invalid bilinear_resize .axir");
+    Check(axir_load(bad_p.c_str()) == nullptr, "axir_load rejects non-u16 bilinear_resize");
+    std::remove(bad_p.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -669,6 +860,7 @@ int main() {
     TestContainerValidation();
     TestSyntheticConvAndPool();
     TestSyntheticSubIpsAndU16Conv();
+    TestBilinearResizeAndMetalAsmEdges();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test check(s) failed\n", g_failures);
         return 1;

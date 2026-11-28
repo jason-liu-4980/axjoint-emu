@@ -77,6 +77,9 @@ int RunPlan(ModelPlan& plan, const void* const* input_ptrs,
             case axir::kOpAffine:
                 ExecAffineOp(plan, context, op, dst);
                 break;
+            case axir::kOpBilinearResize:
+                ExecBilinearResizeOp(plan, context, op, dst, num_threads);
+                break;
             default:
                 plan.ReleaseContext(std::move(context_holder));
                 return -1;

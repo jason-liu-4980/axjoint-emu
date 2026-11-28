@@ -45,9 +45,14 @@ Functional emulator, C++20 runtime, and ONNX compiler for AXERA Gen-1 Pulsar
 Measured on Apple Silicon (AppleClang 21, Metal 4 + SME2) against unmodified
 public AX620A `.joint` models from
 [`AXERA-TECH/ax-models/ax620`](https://github.com/AXERA-TECH/ax-models/tree/main/ax620).
-All five models match the official AX620A x86 reference simulator with 0-byte
-difference across `ref_runner` (PyTorch), bit-exact ONNX (`onnxruntime` CPU),
-`.axir` CPU (1T and 4T), and `.axir` Metal 4:
+Across all 49 public `.joint` models in that directory (`part_0.neu`,
+142,984,188 output bytes on non-zero random inputs), `.axir` CPU (1T and 4T)
+and `.axir` Metal 4 match the official AX620A x86 reference simulator with
+0-byte difference (two models, `palm_detection.joint` and
+`robot_obstacle_detect.joint`, also carry a small `part_1.axe` CPU `Concat`
+tail outside `part_0.neu`). On the benchmarked subset below, `ref_runner`
+(PyTorch) and bit-exact ONNX (`onnxruntime` CPU) also match with 0-byte
+difference:
 
 | Public Model (`ax620/*.joint`) | Input | Merged Ops | ORT CPU (exact ONNX) | CPU SME2 (4T) | Apple Metal 4 MPP | Parity |
 |---|---|---:|---:|---:|---:|---|
@@ -64,23 +69,26 @@ Build and test checks:
 - Linux ARM64 (GCC 12.2, `arm64-neon`, same warning/FP flags): 0 warnings;
   `ctest` passes.
 - `make test`: synthetic C++ `.axir` unit tests and synthetic `.joint` Python /
-  ONNX / CLI tests (covering fused `ConvDrc`, stride-2 `continue_mode`, and
-  `Stats` `ARGMAX`) run without external model files.
+  ONNX / CLI tests (covering fused `ConvDrc`, stride-2 `continue_mode`,
+  `Stats` `ARGMAX`, `BILINEAR_RESIZE`, nested `kAsmBlockRepeat`, and multi-pool
+  `kAsmGather`) run without external model files.
 
 ### Supported Subset & Limitations
 
-- Supported: `CONV` (`8w8f`, `2w8f`, `8w16f`, 1x1 / 3x3 / general / grouped /
-  depthwise / stride-aware `continue_mode` / fused post-pool / `pm=20,23,26` /
-  fused 16-piece `ConvDrc` activation LUTs), `MAXPOOL`, `YUV_CCM` (NV12/NV21),
-  `FMA` (4-channel crossbar, `Stats` `SUM`/`MAX`/`ARGMAX`/`MIN`/`ARGMIN`,
-  16-piece `IDRC` LUTs, u8/u16/f32 outputs), `PACK`/`UNPACK`,
-  `BGR_PACK`/`BGR_UNPACK`, `PADDING`, `BYTE_CROP`, `AREA_RESIZE`, `AFFINE`,
-  multi-WBT weight banks, single-part `.joint` (`part_0.neu`), and standalone `.neu`.
-- Not yet implemented: `ConvCmd.add_input` / `yuv2bgr` / signed 16-bit `Conv`
-  and `ConvDrc` outputs in IR, `bilinear_resize`, `warp`, `remap`, `blend`,
-  `itp`, `ydrc`, `bayer2rggb`, `haar`, `transpose`, `extract`, 4-bit weights /
-  activations, FMA `int8`/`int16` (`data_mode=2/4`) outputs, and multi-part
-  CPU+NPU `.joint` archives (`part_1.neu+`).
+- Supported: `CONV` (`8w8f`, `4w8f`, `2w8f`, `8w16f`, 1x1 / 3x3 / general /
+  grouped / depthwise / stride-aware `continue_mode` / fused post-pool /
+  `pm=20,23,26` / fused 16-piece `ConvDrc` activation LUTs), `MAXPOOL`,
+  `YUV_CCM` (NV12/NV21), `FMA` (4-channel crossbar, `Stats`
+  `SUM`/`MAX`/`ARGMAX`/`MIN`/`ARGMIN`, 16-piece `IDRC` LUTs, u8/u16/f32
+  outputs), `PACK`/`UNPACK`, `BGR_PACK`/`BGR_UNPACK`, `PADDING`, `BYTE_CROP`,
+  `AREA_RESIZE`, `BILINEAR_RESIZE`, `AFFINE`, multi-WBT weight banks,
+  single-part `.joint` (`part_0.neu`), and standalone `.neu`.
+- Not yet implemented: `ConvCmd.add_input` / `yuv2bgr` / `fp32_add_mode` /
+  `batch_w > 1` / signed 16-bit `Conv` and `ConvDrc` outputs in IR, non-bilinear
+  `resize`, `warp`, `remap`, `blend`, `itp`, `ydrc`, `bayer2rggb`, `haar`,
+  `transpose`, `extract`, 4-bit activations, FMA `int8`/`int16`
+  (`data_mode=2/4`) outputs, and multi-part CPU+NPU `.joint` archives
+  (`part_1.axe` / `part_1.neu+`).
 
 ## Building
 

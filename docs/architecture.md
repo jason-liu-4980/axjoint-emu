@@ -20,8 +20,8 @@ or lifted FP32), or a compiled `.axir` execution plan on CPU/Metal backends.
 `AX620ANativeSession` executes `PulsarModel.cmds.cmds` directly against flat
 DDR and OCM byte arrays (`LD`, `FETCH`, `CONV`, `MV`, `ST`, and DMA SubIPs
 `yuv_format`, `ccm`, `padding`, `byte_crop`, `pack`, `unpack`, `fma`,
-`area_resize`, `affine`). It serves as the reference oracle for compiler and
-backend parity tests.
+`area_resize`, `bilinear_resize`, `affine`). It serves as the reference oracle
+for compiler and backend parity tests.
 
 ## Tile-Merging IR & ONNX Compilers (`ir_compiler.py`, `onnx_nchw_opt.py`, `onnx_clean_fp32.py`)
 
@@ -36,9 +36,9 @@ DDR-stitched halo tiles, output-channel splits, and depthwise slices).
   and conv-fused 16-piece `ConvDrc` LUTs are lowered to mergeable `IRFma(IDRC)`
   ops.
 - Fixed-point tile merging (`ir_compiler.py`, Phase 2): iteratively merges
-  adjacent `YUV_CCM`, `FMA`, `Pack`/`Unpack`/`Affine`/`AreaResize`, `Conv`, and
-  `MaxPool` tiles across H-strips, W-tiles, OC-splits, depthwise groups, and
-  batches while checking DAG acyclicity.
+  adjacent `YUV_CCM`, `FMA`, `Pack`/`Unpack`/`Affine`/`AreaResize`/`BilinearResize`,
+  `Conv`, and `MaxPool` tiles across H-strips, W-tiles, OC-splits, depthwise
+  groups, and batches while checking DAG acyclicity.
 - Bit-exact ONNX (`ir_compiler.py` + `onnx_nchw_opt.py`): emits Opset-17
   `ConvInteger` and 65,536-entry hardware IDRC LUTs, then propagates NCHW
   layout across elementwise/shape ops, pushes provable `uint8` casts upstream,
@@ -48,8 +48,8 @@ DDR-stitched halo tiles, output-channel splits, and depthwise slices).
   offsets into native NCHW FP32 `Conv` (computed in float64 before narrowing to
   float32) and lifts common hardware idioms to standard ops (`4-FMA -> Softmax`,
   IDRC LUT curve matching to `Sigmoid`/`Exp`/`SiLU`/`Tanh`/`HardSwish`/`LeakyReLU`,
-  `Pack+AreaResize+Affine+Unpack -> AveragePool`, sparse 1x1 residual `Conv ->
-  Mul+Add`).
+  `Pack+AreaResize+Affine+Unpack -> AveragePool`, full-frame `BilinearResize ->
+  Resize(linear)`, sparse 1x1 residual `Conv -> Mul+Add`).
 
 ## `.axir` Plan Compiler & C++20 / Metal 4 Runtime (`axir_compiler.py`, `core/`)
 
