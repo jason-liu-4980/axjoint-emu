@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 kojimako.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.12"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip numpy onnx onnxruntime
+
+      - name: Build C++20 runtime and run CTest
+        run: make cpp-test PYTHON=python JOBS=4
+
+      - name: Run self-contained Python unit and synthetic .joint pipeline tests
+        run: make py-test PYTHON=python
+
+      - name: Verify BYOM suite skips cleanly when AXJOINT_MODEL_DIR is unset
+        run: make byom-test PYTHON=python
